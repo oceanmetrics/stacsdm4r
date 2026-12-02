@@ -14,7 +14,9 @@ character vector of the same length
 }
 \description{
 Lowercases, replaces anything that is not a letter, digit, dot or dash with an underscore and
-collapses repeats, so the same input always yields the same slug.
+collapses repeats, so the same input always yields the same slug. The slug starts and ends
+with a letter or digit and holds no \verb{--} and no \code{..}, which is what the hosted publish API
+takes as the name of a Collection or an Item.
 }
 \examples{
 sdm_slug("Gadus morhua")

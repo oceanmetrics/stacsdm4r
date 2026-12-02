@@ -82,6 +82,18 @@ documents written for 1.0.0.
   value column) is published once: the hosted target sends one part, named for the first of
   the sharing asset keys, and the quota and item-size checks, like the `bytes` every target
   reports, count it once. A folder, an object store and a STAC API get one copy as well.
+- After a hosted publish, `items$bytes` and `quota` are the server's figures (`bytes`,
+  `used_bytes`, `quota_bytes` of its answers) and no longer the client's estimate; a dry run
+  reports the estimate and marks it (`quota$estimate`). The quota check before an upload adds
+  2 KiB an Item for what the server adds to the Item it stores. Sizes are printed in binary
+  units labelled as such (`10 MiB`, `1 GiB`), as the server names its plans.
+- `sdm_slug()` (and with it `sdm_item_id()`) returns a name that starts and ends with a letter
+  or digit and has no `--` and no `..`, as the hosted API requires of Collection and Item names.
+- Fixed: `sdm_publish(target = "hosted")` stopped with a `names` error for an Item none of
+  whose assets is a local file.
+- A Collection document over 256 KiB is not sent to the hosted API, with a warning of class
+  `sdm_collection_not_sent`. A 422 `invalid_item` prints the server's headline once and each
+  problem once.
 - Hosted publishing waits for a busy account: HTTP 409 `publish_in_progress` is retried after
   the server's `Retry-After` (else a growing wait), `tries = 3` times in all by default, in
   `sdm_publish()` and `sdm_unpublish()`; after that the error has the class

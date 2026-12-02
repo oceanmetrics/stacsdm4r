@@ -20,6 +20,11 @@ HOSTED_TEXT_MAX_BYTES <- 8 * 1024^2
 HOSTED_ITEM_MAX_BYTES <- 1024^2
 HOSTED_COLLECTION_MAX_BYTES <- 256 * 1024
 HOSTED_MAX_ASSETS     <- 50
+# what the stored item is larger by than the one that is sent: the server gives every stored
+# asset its absolute url, file:size and file:checksum, and the item its links and review
+# fields (0.7 to 1.3 kB an item in the server's end-to-end run). added to the estimate of each
+# item before the quota is checked; the server's own `bytes` is the figure that counts.
+HOSTED_ITEM_ALLOWANCE_BYTES <- 2048
 
 # the path segments of the hosted api, by the server's own rules: <user> and <collection> are
 # lower-case slugs without `--`, <item> is the item id, and none is `v<digits>` alone (a folder
@@ -201,8 +206,9 @@ api_check <- function(resp, what, tries = NULL) {
       if (is_string(body$upgrade_url)) c("i" = sprintf("More room: %s", body$upgrade_url))),
     too_large      = c("x" = sprintf("The upload is larger than the server accepts for one Item%s.",
                                      if (!is.null(body$max_item_bytes)) paste0(" (", mb(body$max_item_bytes), ")") else "")),
+    # the server's message is the headline; each problem is listed once, pointer first
     invalid_item   = c(
-      "x" = "The server rejected the Item as invalid.",
+      if (!is_string(body$message)) c("x" = "The server rejected the Item as invalid."),
       stats::setNames(trimws(paste0(findings$pointer, ifelse(nzchar(findings$pointer), ": ", ""), findings$message)), rep("*", nrow(findings)))),
     publish_in_progress = c(
       "x" = sprintf("Another publish or removal of this account was still in progress%s.",
@@ -211,8 +217,14 @@ api_check <- function(resp, what, tries = NULL) {
     missing_token  = ,
     invalid_token  = c("x" = "The token was not accepted.", "i" = "Check the environment variable STACSDM_TOKEN."),
     character())
+  # a headline that says the problems are "listed in errors" is followed by that list here
+  headline <- if (is_string(body$message)) sub(",? listed in errors\\.?$", "", body$message)
+  if (identical(code, "invalid_item") && !is.null(headline) && nrow(findings)) {
+    # an older server put the problems into the message as well: keep the first line only
+    headline <- strsplit(headline, "\n", fixed = TRUE)[[1]][1]
+  }
   cli::cli_abort(
-    c("{what}: HTTP {status} ({code}){if (is_string(body$message)) paste0(': ', body$message) else ''}", detail),
+    c("{what}: HTTP {status} ({code}){if (!is.null(headline)) paste0(': ', headline) else ''}", detail),
     class = c(paste0("sdm_api_", code), "sdm_api_error"), status = status, error = code, response = body,
     errors = findings, call = NULL)
 }
@@ -254,7 +266,7 @@ sdm_me <- function(token = NULL, api = NULL) {
 #'   (the server counts both; an asset that stays at its own `https://` address counts nothing)
 #' @param used bytes already stored for the account (`used_bytes` of [sdm_me()])
 #' @param quota quota of the account in bytes (`quota_bytes` of [sdm_me()]); the free tier has
-#'   10 MB. `Inf` for an account without a quota (`unlimited` of [sdm_me()]).
+#'   10 MiB. `Inf` for an account without a quota (`unlimited` of [sdm_me()]).
 #' @param max_item largest single Item the server accepts (`max_item_bytes`), with
 #'   `largest_item` the largest one about to be sent
 #' @param largest_item see `max_item`
@@ -495,14 +507,22 @@ item_uploads <- function(it, files = item_files(it)) {
 #' @param harvest for `"hosted"`: id of a registered node to ping afterwards
 #'   ([sdm_ping_harvester()])
 #' @param validate whether to validate the catalog first
-#' @param dry_run do everything except writing to the target: returns what would be sent
+#' @param dry_run do everything except writing to the target: returns what would be sent. For
+#'   `"hosted"` the sizes are then the client's estimate: each Item document and its files (a
+#'   shared file once). The server stores a little more than is sent, because it adds the
+#'   address, size and checksum of every stored file and the links of the Item, so the quota
+#'   check before an upload adds 2 KiB an Item to the estimate. The server's figures are
+#'   authoritative: after a publish, `items$bytes` and `quota` (`bytes`, `used`, `quota`) are
+#'   those of its answers, and `quota$estimate` is `FALSE`.
 #' @param tries for `"hosted"`: how many times a request is sent while another publish or removal
 #'   of the same account is in progress. The server takes one at a time for an account and
 #'   answers the others HTTP 409 `publish_in_progress`; the request is sent again after the
 #'   wait the server names (`Retry-After`), or a growing one, and after `tries` attempts the
 #'   call stops with an error of class `sdm_api_publish_in_progress`. Default 3.
 #' @return list of class `sdm_published` with `target`, `kind` (`"static"`, `"api"` or
-#'   `"hosted"`), `items` (data frame with `collection`, `id`, `bytes`, `href`), and for
+#'   `"hosted"`), `items` (data frame with `collection`, `id`, `bytes`, `href`; for `"hosted"`
+#'   `bytes` is the size the server stored, as its answer gives it, and in a dry run the
+#'   client's estimate), and for
 #'   `"hosted"` the `user`, the `responses` of the server (a list named by Item id), with
 #'   `review = TRUE` the answers to the review submissions in `review` (named the same way), and
 #'   the `quota` check. When the quota check fails nothing is sent and the error, of class
@@ -713,12 +733,15 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
     check_hosted_names(user = me$user)
   }
   # `unlimited` is authoritative: quota_bytes of such an account is only a very large number
+  # the estimate of each item (its document and its files) plus what the server adds to the
+  # document it stores
   quota <- sdm_check_quota(
-    bytes        = sum(items$bytes),
+    bytes        = sum(items$bytes + HOSTED_ITEM_ALLOWANCE_BYTES),
     used         = as.numeric(me$used_bytes %||% 0),
     quota        = if (isTRUE(me$unlimited)) Inf else as.numeric(me$quota_bytes %||% FREE_QUOTA_BYTES),
     max_item     = if (!is.null(me$max_item_bytes)) as.numeric(me$max_item_bytes),
-    largest_item = max(items$bytes))
+    largest_item = max(items$bytes) + HOSTED_ITEM_ALLOWANCE_BYTES)
+  quota$estimate <- TRUE
   if (!quota$ok && isTRUE(getOption("stacsdm4r.quota_check", TRUE))) {
     # where more room is to be had: as the account says, else as the plans say
     upgrade_url <- if (is_string(me$upgrade_url)) me$upgrade_url else if (!dry_run) {
@@ -736,29 +759,49 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
   user      <- me$user
   responses <- list()
   reviews   <- list()
+  # the server takes the descriptive fields of a collection only up to a size: a larger
+  # document is not sent, and said once
+  for (cl in tree) {
+    if (file.size(cl$path) > HOSTED_COLLECTION_MAX_BYTES) {
+      cli::cli_warn(c(
+        "The Collection document of {.val {cl$id}} is {fmt_bytes(file.size(cl$path))}; the hosted API takes {fmt_bytes(HOSTED_COLLECTION_MAX_BYTES)} at most, so it is not sent.",
+        "i" = "The Items are published; the Collection keeps the title, description and other fields the server already has, or gets defaults.",
+        "i" = "Shorten the Collection (long summaries or many links to Items are the usual cause) and publish again to set its fields."),
+        class = "sdm_collection_not_sent")
+    }
+  }
   for (cl in tree) {
     for (it in cl$items) {
       url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, cl$id, it$id)
       files <- item_uploads(it)
       # the item first, then the descriptive fields of its collection, then one part per file:
-      # a file that several assets share goes once, under the first of their keys
+      # a file that several assets share goes once, under the first of their keys (sprintf(),
+      # not paste0(), names the parts: an item without a file of its own has none)
       parts <- c(
         list(item = curl::form_file(it$path, type = "application/geo+json")),
         if (file.size(cl$path) <= HOSTED_COLLECTION_MAX_BYTES) list(collection = curl::form_file(cl$path, type = "application/json")),
         stats::setNames(lapply(names(files), function(k) {
           curl::form_file(files[[k]], type = it$doc$assets[[k]]$type)
-        }), paste0("asset:", names(files))))
+        }), sprintf("asset:%s", names(files))))
       req  <- do.call(httr2::req_body_multipart, c(list(api_request(url, token) |> httr2::req_method("PUT")), parts))
       resp <- api_perform_busy(req, sprintf("Upload of %s", it$id), tries)
       api_check(resp, sprintf("Upload of %s", it$id), tries)
       body <- api_body(resp)
       responses[[it$id]] <- body
-      items$href[items$collection == cl$id & items$id == it$id] <- body$links$item %||% NA_character_
+      row <- items$collection == cl$id & items$id == it$id
+      items$href[row] <- body$links$item %||% NA_character_
+      # what the server stored, item document included: its figure, not the estimate
+      if (is.numeric(body$bytes) && length(body$bytes) == 1) items$bytes[row] <- body$bytes
       if (review) reviews[[it$id]] <- sdm_submit_review(user, cl$id, it$id, note = note, token = token, api = api)
     }
   }
   if (!is.null(harvest)) sdm_ping_harvester(harvest, token = token, api = api)
   last <- responses[[length(responses)]]
+  stored <- vapply(responses, function(b) if (is.numeric(b$bytes) && length(b$bytes) == 1) as.numeric(b$bytes) else NA_real_, numeric(1))
+  if (!anyNA(stored)) {
+    quota$bytes    <- sum(stored)
+    quota$estimate <- FALSE
+  }
   if (!is.null(last$used_bytes)) {
     unlimited       <- isTRUE(last$unlimited) || isTRUE(me$unlimited)
     quota$used      <- as.numeric(last$used_bytes)

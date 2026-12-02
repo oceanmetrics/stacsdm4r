@@ -155,7 +155,8 @@ out$items[, c("collection", "id", "href")]
 
 To a STAC API with the transaction extension, or to the hosted Ocean Metrics publish API. The
 token is read from the environment variable `STACSDM_TOKEN`; it is never written to disk or
-printed. The quota is checked before anything is uploaded.
+printed. The quota is checked before anything is uploaded, from an estimate of what will be
+stored; the sizes a publish returns are the server's.
 
 ```{r, eval = FALSE}
 sdm_publish(catalog_dir, "https://stac.example.org/api", base_url = "https://example.org/stac")

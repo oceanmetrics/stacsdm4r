@@ -19,7 +19,7 @@ sdm_check_quota(
 \item{used}{bytes already stored for the account (\code{used_bytes} of \code{\link[=sdm_me]{sdm_me()}})}
 
 \item{quota}{quota of the account in bytes (\code{quota_bytes} of \code{\link[=sdm_me]{sdm_me()}}); the free tier has
-10 MB. \code{Inf} for an account without a quota (\code{unlimited} of \code{\link[=sdm_me]{sdm_me()}}).}
+10 MiB. \code{Inf} for an account without a quota (\code{unlimited} of \code{\link[=sdm_me]{sdm_me()}}).}
 
 \item{max_item}{largest single Item the server accepts (\code{max_item_bytes}), with
 \code{largest_item} the largest one about to be sent}

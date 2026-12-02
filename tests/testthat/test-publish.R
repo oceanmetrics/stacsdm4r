@@ -42,6 +42,18 @@ hosted_handler <- function(me = ME, put = NULL) {
   }
 }
 
+# a catalog of remote and local assets without a raster: one item in the collection `id`
+fx_plain_catalog <- function(dir, assets, id = "example", item_id = "example-gadus_morhua") {
+  item <- fx_item(item_id, assets = assets)
+  sdm_write_catalog(dir, sdm_collection(id, "Example surfaces", list(item)), list(item), index = FALSE)
+  dir
+}
+fx_file <- function(dir, name, content = "x") {
+  f <- file.path(dir, name)
+  writeBin(if (is.raw(content)) content else charToRaw(content), f)
+  f
+}
+
 # configuration ----
 test_that("the api address comes from the argument, then the environment, then the default", {
   withr::local_envvar(STACSDM_API = NA)
@@ -82,12 +94,12 @@ test_that("the quota check: fits, exceeds, and the largest single Item", {
   expect_match(ok$message, "fits the quota")
   over <- sdm_check_quota(8 * mb, used = 3 * mb)
   expect_false(over$ok)
-  expect_match(over$message, "exceeds the quota (3.0 MB used of 10.0 MB; over by 1.0 MB)", fixed = TRUE)
+  expect_match(over$message, "exceeds the quota (3 MiB used of 10 MiB; over by 1 MiB)", fixed = TRUE)
   expect_true(sdm_check_quota(10 * mb)$ok)
   expect_false(sdm_check_quota(10 * mb + 1)$ok)
   big <- sdm_check_quota(6 * mb, quota = 100 * mb, max_item = 5 * mb, largest_item = 6 * mb)
   expect_false(big$ok)
-  expect_match(big$message, "larger than the 5.0 MB", fixed = TRUE)
+  expect_match(big$message, "larger than the 5 MiB", fixed = TRUE)
   unl <- sdm_check_quota(500 * mb, used = 900 * mb, quota = Inf)
   expect_true(unl$ok)
   expect_match(unl$message, "no quota")
@@ -110,8 +122,8 @@ test_that("error bodies of the api become classed conditions that never show the
     list(401L, list(error = "invalid_token", message = "token not recognised"), "sdm_api_invalid_token", "token was not accepted"),
     list(401L, list(error = "missing_token", message = "no token"), "sdm_api_missing_token", "HTTP 401"),
     list(402L, list(error = "quota_exceeded", message = "over quota", quota_bytes = 10 * 1024^2, used_bytes = 9.5 * 1024^2,
-                    upgrade_url = "https://example.org/upgrade"), "sdm_api_quota_exceeded", "9.5 MB used of 10.0 MB"),
-    list(413L, list(error = "too_large", message = "item too large", max_item_bytes = 90 * 1024^2), "sdm_api_too_large", "larger than the server accepts for one Item (90.0 MB)"),
+                    upgrade_url = "https://example.org/upgrade"), "sdm_api_quota_exceeded", "9.5 MiB used of 10 MiB"),
+    list(413L, list(error = "too_large", message = "item too large", max_item_bytes = 90 * 1024^2), "sdm_api_too_large", "larger than the server accepts for one Item (90 MiB)"),
     list(403L, list(error = "not_owner", message = "the token belongs to another account"), "sdm_api_not_owner", "another account"),
     list(422L, list(error = "invalid_item", message = "invalid", errors = list("/properties/sdm:method: is required"),
                     details = list(list(pointer = "/properties/sdm:method", message = "is required", keyword = "required"))),
@@ -181,8 +193,18 @@ test_that("hosted: /me, then one multipart PUT per Item with the item and its as
   expect_equal(out$kind, "hosted")
   expect_equal(out$user, "example")
   expect_equal(out$items$id, "example-gadus_morhua")
-  # the server counts the item document as well as its files, so the client does too
-  expect_equal(out$items$bytes, sum(file.size(file.path(cat_dir, "example/items", c("gadus_morhua.tif", "example-gadus_morhua.json")))))
+  # the size reported is the one the server stored, from its answer, and so is the use of the quota
+  expect_equal(out$items$bytes, 2048)
+  expect_equal(out$quota$bytes, 2048)
+  expect_false(out$quota$estimate)
+  expect_equal(out$quota$quota, 10 * 1024^2)
+  # before a publish there is only the estimate: the item document and its files, and for the
+  # quota check 2 KiB more an item, which is about what the server adds to the document it stores
+  sent <- sum(file.size(file.path(cat_dir, "example/items", c("gadus_morhua.tif", "example-gadus_morhua.json"))))
+  dry  <- sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE)
+  expect_equal(dry$items$bytes, sent)
+  expect_equal(dry$quota$bytes, sent + 2048)
+  expect_true(dry$quota$estimate)
   expect_equal(out$items$href, "https://stac.example.org/collections/example/example/items/example-gadus_morhua")
   expect_equal(out$responses[["example-gadus_morhua"]]$links$assets$data, "https://files.example.org/x.tif")
   expect_equal(out$quota$used, 1024^2 + 2048)
@@ -190,6 +212,111 @@ test_that("hosted: /me, then one multipart PUT per Item with the item and its as
   shown <- c(cli::cli_fmt(print(out)), capture.output(str(out)))
   expect_false(any(grepl(TOKEN, shown, fixed = TRUE)))
   expect_true(any(grepl("Published 1 Item", shown, fixed = TRUE)))
+  # what is printed is the server's: 2 KiB stored, and its used and quota figures
+  expect_true(any(grepl("example-gadus_morhua (2 KiB)", shown, fixed = TRUE)))
+  expect_true(any(grepl("1 MiB used of 10 MiB", shown, fixed = TRUE)))
+})
+
+test_that("hosted: the pre-check allows for what the server adds to the stored Item", {
+  dir <- fx_dir()
+  src <- file.path(dir, "src")
+  dir.create(src)
+  cat_dir <- fx_plain_catalog(file.path(dir, "cat"), list(data = sdm_asset(fx_file(src, "t.csv", strrep("a", 1000)))))
+  sent <- 1000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json"))
+  expect_equal(stacsdm4r:::HOSTED_ITEM_ALLOWANCE_BYTES, 2048)
+  # room for exactly what is sent is not room for what is stored: refused before any upload
+  exact <- utils::modifyList(ME, list(quota_bytes = sent, used_bytes = 0, max_item_bytes = sent))
+  log   <- mock_api(hosted_handler(me = exact))
+  cond  <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
+  expect_s3_class(cond, "sdm_quota_exceeded")
+  expect_equal(cond$quota$bytes, sent + 2048)
+  expect_false(any(grepl("^PUT ", calls(log))))
+  # with the allowance it goes, and the figure reported is the server's
+  roomy <- utils::modifyList(ME, list(quota_bytes = sent + 2048, used_bytes = 0, max_item_bytes = sent + 2048))
+  log   <- mock_api(hosted_handler(me = roomy, put = function(req) json(list(item_id = "example-gadus_morhua", bytes = sent + 913, used_bytes = sent + 913,
+                                                                         quota_bytes = sent + 2048, links = list(item = "https://stac.example.org/i.json")))))
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  expect_equal(out$items$bytes, sent + 913)
+  expect_equal(out$quota$used, sent + 913)
+  # an answer without `bytes` leaves the estimate, marked as one
+  mock_api(hosted_handler(me = roomy, put = function(req) json(list(item_id = "example-gadus_morhua", links = list(item = "https://stac.example.org/i.json")))))
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  expect_equal(out$items$bytes, sent)
+  expect_true(out$quota$estimate)
+})
+
+test_that("sizes are printed in binary units and labelled as the server labels its plans", {
+  f <- stacsdm4r:::fmt_bytes
+  expect_equal(f(10 * 1024^2), "10 MiB")
+  expect_equal(f(1024^3), "1 GiB")
+  expect_equal(f(10 * 1024^3), "10 GiB")
+  expect_equal(f(90 * 1024^2), "90 MiB")
+  expect_equal(f(9.5 * 1024^2), "9.5 MiB")
+  expect_equal(f(10.5 * 1000^2), "10 MiB")
+  expect_equal(f(1536), "1.5 KiB")
+  expect_equal(f(2048), "2 KiB")
+  expect_equal(f(512), "512 B")
+  expect_equal(f(Inf), "unlimited")
+  expect_match(sdm_check_quota(1024^2)$message, "of 10 MiB", fixed = TRUE)
+})
+
+test_that("hosted: an Item whose assets are all at their own address is published without a file part", {
+  dir <- fx_dir()
+  cat_dir <- fx_plain_catalog(file.path(dir, "cat"), list(data = sdm_asset("https://example.org/sdm/p.tif")))
+  log <- mock_api(hosted_handler())
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  expect_s3_class(out, "sdm_published")
+  expect_named(log$reqs[[2]]$body$data, c("item", "collection"))
+})
+
+test_that("hosted: a Collection document over 256 KiB is not sent, and said", {
+  dir <- fx_dir()
+  cat_dir <- fx_plain_catalog(file.path(dir, "cat"), list(data = sdm_asset("https://example.org/sdm/p.tif")))
+  log <- mock_api(hosted_handler())
+  expect_no_warning(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API))
+  expect_named(log$reqs[[2]]$body$data, c("item", "collection"))
+  # the same collection with a very long description
+  path <- file.path(cat_dir, "example/collection.json")
+  coll <- sdm_read(path)
+  coll$description <- strrep("A long description. ", 14000)
+  sdm_write(coll, path)
+  expect_gt(file.size(path), 256 * 1024)
+  log <- mock_api(hosted_handler())
+  expect_warning(out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API),
+                 "the hosted API takes 256 KiB at most, so it is not sent", class = "sdm_collection_not_sent")
+  expect_named(log$reqs[[2]]$body$data, "item")
+  expect_equal(out$items$id, "example-gadus_morhua")
+  # a dry run sends nothing and warns of nothing
+  expect_no_warning(sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE))
+})
+
+test_that("hosted: a 422 prints the server's headline once and each problem once", {
+  dir <- fx_dir()
+  cat_dir <- fx_plain_catalog(file.path(dir, "cat"), list(data = sdm_asset("https://example.org/sdm/p.tif")))
+  enum <- "must be one of: occurrence, range, suitability, probability, density, biomass, richness"
+  body <- list(error = "invalid_item", message = "the Item is not valid: 2 problems, listed in errors",
+               errors  = list(paste0("/properties/sdm:response_type: ", enum), "/id: must equal the item of the path"),
+               details = list(list(pointer = "/properties/sdm:response_type", message = enum, keyword = "enum"),
+                              list(pointer = "/id", message = "must equal the item of the path", keyword = "publish")))
+  mock_api(hosted_handler(put = function(req) json(body, 422L)))
+  cond <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
+  expect_s3_class(cond, "sdm_api_invalid_item")
+  msg   <- paste(conditionMessage(cond), collapse = "\n")
+  count <- function(x) lengths(regmatches(msg, gregexpr(x, msg, fixed = TRUE)))
+  expect_match(msg, "Upload of example-gadus_morhua: HTTP 422 (invalid_item): the Item is not valid: 2 problems", fixed = TRUE)
+  expect_equal(count("the Item is not valid"), 1)
+  expect_equal(count("/properties/sdm:response_type"), 1)
+  expect_equal(count("/id: must equal the item of the path"), 1)
+  expect_equal(count("must be one of: occurrence"), 1)
+  expect_equal(count("listed in errors"), 0)
+  expect_equal(count("rejected the Item"), 0)
+  expect_equal(cond$errors$pointer, c("/properties/sdm:response_type", "/id"))
+  expect_equal(cond$response$message, body$message)
+  # a server that sends no headline gets one from the client
+  mock_api(hosted_handler(put = function(req) json(body[c("error", "errors")], 422L)))
+  msg <- conditionMessage(tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c))
+  expect_match(msg, "The server rejected the Item as invalid", fixed = TRUE)
+  expect_equal(lengths(regmatches(msg, gregexpr("/id: must equal", msg, fixed = TRUE))), 1)
 })
 
 test_that("hosted: review and harvest follow the upload", {
@@ -402,6 +529,19 @@ test_that("names are checked by the server's rules before anything is sent", {
   expect_error(chk(collection = "-ranges"), class = "sdm_bad_name")
   expect_error(chk(collection = "a..b"), class = "sdm_bad_name")
   expect_error(chk(item = "a/b"), "item 'a/b'", class = "sdm_bad_name")
+  # the first character is a letter or digit, as the server's patterns have it
+  for (first in c("_", ".", "-")) {
+    expect_error(chk(item = paste0(first, "cod")), "starting with a letter or digit", class = "sdm_bad_name")
+    expect_error(chk(collection = paste0(first, "ranges")), class = "sdm_bad_name")
+    expect_error(chk(collection = paste0("ranges", first)), class = "sdm_bad_name")
+  }
+  expect_true(chk(item = "Cod_2019.v2-a"))
+  expect_error(chk(item = strrep("a", 161)), class = "sdm_bad_name")
+  expect_true(chk(item = strrep("a", 160)))
+  # what sdm_slug() and sdm_item_id() make is always taken
+  for (raw in c("_Gadus morhua_", "..hidden", "--a--b--", "A  /  B", ".a..b.", "Ranges (v2)")) {
+    expect_true(chk(collection = sdm_slug(raw), item = sdm_item_id("example", raw)), info = raw)
+  }
   for (v in c("v1", "V2", "v20261101")) {
     expect_error(chk(user = v), "reserved for versioned folders", class = "sdm_bad_name")
     expect_error(chk("example", v, "x"), "reserved for versioned folders", class = "sdm_bad_name")
@@ -412,18 +552,6 @@ test_that("names are checked by the server's rules before anything is sent", {
   expect_error(sdm_unpublish("example", "v1", "x", token = TOKEN, api = API), class = "sdm_bad_name")
   expect_length(log$reqs, 0)
 })
-
-# a catalog of remote and local assets without a raster: one item in the collection `id`
-fx_plain_catalog <- function(dir, assets, id = "example", item_id = "example-gadus_morhua") {
-  item <- fx_item(item_id, assets = assets)
-  sdm_write_catalog(dir, sdm_collection(id, "Example surfaces", list(item)), list(item), index = FALSE)
-  dir
-}
-fx_file <- function(dir, name, content = "x") {
-  f <- file.path(dir, name)
-  writeBin(if (is.raw(content)) content else charToRaw(content), f)
-  f
-}
 
 test_that("hosted: a collection or item name the server refuses stops before any request", {
   dir <- fx_dir()
@@ -456,8 +584,9 @@ test_that("hosted: an asset at its own https address is not uploaded and not cou
   expect_named(log$reqs[[2]]$body$data, c("item", "collection", "asset:report"))
   expect_equal(log$reqs[[2]]$body$data[["asset:report"]]$type, "text/csv")
   item_json <- file.path(cat_dir, "example/items/example-gadus_morhua.json")
-  expect_equal(out$items$bytes, file.size(csv) + file.size(item_json))
-  expect_equal(out$quota$bytes, file.size(csv) + file.size(item_json))
+  dry <- sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE)
+  expect_equal(dry$items$bytes, file.size(csv) + file.size(item_json))
+  expect_equal(dry$quota$bytes, file.size(csv) + file.size(item_json) + 2048)
 })
 
 test_that("hosted: a kind of file the server does not store is refused before any request", {
@@ -489,7 +618,7 @@ test_that("hosted: a kind of file the server does not store is refused before an
   # a text kind is read whole by the server: 8 MiB at most
   big <- fx_file(src, "big.csv", raw(8 * 1024^2 + 1))
   cat_dir <- fx_plain_catalog(file.path(dir, "big"), list(data = sdm_asset("https://example.org/sdm/p.tif"), table = sdm_asset(big, roles = "metadata")))
-  expect_error(sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE), "8.0 MB at most", fixed = TRUE, class = "sdm_asset_not_hosted")
+  expect_error(sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE), "8 MiB at most", fixed = TRUE, class = "sdm_asset_not_hosted")
 })
 
 test_that("hosted: the pre-check counts the item document, so files that just fit alone are refused", {
@@ -503,7 +632,7 @@ test_that("hosted: the pre-check counts the item document, so files that just fi
   log   <- mock_api(hosted_handler(me = tight))
   cond  <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
   expect_s3_class(cond, "sdm_quota_exceeded")
-  expect_equal(cond$quota$bytes, 1000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json")))
+  expect_equal(cond$quota$bytes, 1000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json")) + 2048)
   expect_equal(calls(log), c("GET /v1/me", "GET /v1/plans"))
   # the check can be left to the server, which knows what a re-publish releases
   withr::local_options(stacsdm4r.quota_check = FALSE)
@@ -758,9 +887,10 @@ test_that("hosted: a file that several assets share is sent once, under the firs
   put <- log$reqs[[2]]
   expect_named(put$body$data, c("item", "collection", "asset:data"))
   expect_equal(basename(put$body$data[["asset:data"]]$path), "cells.csv")
-  # counted once, with the item document
-  expect_equal(out$items$bytes, 600 + file.size(item))
-  expect_equal(out$quota$bytes, 600 + file.size(item))
+  # counted once in the estimate, with the item document
+  dry <- sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE)
+  expect_equal(dry$items$bytes, 600 + file.size(item))
+  expect_equal(dry$quota$bytes, 600 + file.size(item) + 2048)
   # the answer names every sharing asset, with the one address
   expect_equal(unlist(out$responses[[1]]$links$assets), c(data = shared, data_lo = shared, data_hi = shared))
 })
@@ -769,7 +899,7 @@ test_that("hosted: the quota and item-size checks count a shared file once", {
   cat_dir <- fx_shared_catalog(fx_dir(), bytes = 5000)
   once    <- 5000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json"))
   # room for the file once, not three times: the publish goes through
-  fits <- utils::modifyList(ME, list(quota_bytes = once + 100, used_bytes = 0, max_item_bytes = once + 100))
+  fits <- utils::modifyList(ME, list(quota_bytes = once + 2048 + 100, used_bytes = 0, max_item_bytes = once + 2048 + 100))
   expect_lt(fits$quota_bytes, 3 * 5000)
   log <- mock_api(hosted_handler(me = fits))
   out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
@@ -777,7 +907,7 @@ test_that("hosted: the quota and item-size checks count a shared file once", {
   expect_equal(sum(grepl("^PUT ", calls(log))), 1)
   expect_true(sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE)$items$bytes == once)
   # and it is refused when even one copy does not fit
-  log <- mock_api(hosted_handler(me = utils::modifyList(fits, list(max_item_bytes = once - 1))))
+  log <- mock_api(hosted_handler(me = utils::modifyList(fits, list(max_item_bytes = once + 2048 - 1))))
   expect_error(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), class = "sdm_quota_exceeded")
   expect_false(any(grepl("^PUT ", calls(log))))
 })

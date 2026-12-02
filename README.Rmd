@@ -139,7 +139,10 @@ sdm_publish(catalog, "hosted", review = TRUE)          # upload, then submit for
 Before anything is uploaded the client checks what the server would refuse: Collection ids and
 Item ids the server does not take (lower-case slugs, no `--`, never `v` and digits alone), kinds
 of file it does not store (it stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV), and
-the quota, counting each Item document with its files. An asset with an `https://` href stays
+the quota, counting each Item document with its files. That count is an estimate: the server
+stores a little more than it is sent (it adds the address, size and checksum of each file to the
+Item), so the check adds 2 KiB an Item, and what a publish returns and prints (`items$bytes`,
+`quota`) are the server's own figures. An asset with an `https://` href stays
 where it is and costs nothing. Errors of the API are classed conditions (`sdm_api_quota_exceeded`,
 `sdm_api_too_large`, `sdm_api_invalid_item`, ...) carrying the server's own fields; the
 client-side quota error (`sdm_quota_exceeded`) carries the address for more room in

@@ -4,6 +4,10 @@ test_that("slug is lowercase, safe and idempotent", {
   expect_equal(sdm_slug(" AMNH / NYC "), "amnh_nyc")
   expect_equal(sdm_slug(sdm_slug("A b")), sdm_slug("A b"))
   expect_equal(sdm_slug("fc.LQ_rm.1"), "fc.lq_rm.1")
+  # a slug starts and ends with a letter or digit and has no -- and no ..
+  expect_equal(sdm_slug(c("_Gadus morhua_", "..hidden", "--a--b--", ".a..b.", "-x-", "a - b")), c("gadus_morhua", "hidden", "a-b", "a.b", "x", "a_-_b"))
+  expect_equal(sdm_slug(sdm_slug("--a--b--")), "a-b")
+  expect_equal(sdm_slug("___"), "")
 })
 
 test_that("item id is deterministic and sensitive to its parts", {

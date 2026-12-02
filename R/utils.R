@@ -123,7 +123,9 @@ ptr_get <- function(doc, pointer) {
 #' Make a URL and file-system safe identifier
 #'
 #' Lowercases, replaces anything that is not a letter, digit, dot or dash with an underscore and
-#' collapses repeats, so the same input always yields the same slug.
+#' collapses repeats, so the same input always yields the same slug. The slug starts and ends
+#' with a letter or digit and holds no `--` and no `..`, which is what the hosted publish API
+#' takes as the name of a Collection or an Item.
 #'
 #' @param x character vector
 #' @return character vector of the same length
@@ -135,7 +137,9 @@ sdm_slug <- function(x = character()) {
   x <- tolower(trimws(as.character(x)))
   x <- gsub("[^a-z0-9.-]+", "_", x)
   x <- gsub("_+", "_", x)
-  gsub("^_|_$", "", x)
+  x <- gsub("-{2,}", "-", x)
+  x <- gsub("\\.{2,}", ".", x)
+  gsub("^[^a-z0-9]+|[^a-z0-9]+$", "", x)
 }
 
 #' Deterministic STAC Item id from its parts
@@ -371,5 +375,9 @@ resolve_href <- function(href, base = NULL) {
 fmt_bytes <- function(b) {
   if (is.null(b) || is.na(b)) return("?")
   if (is.infinite(b)) return("unlimited")
-  if (b < 1024) sprintf("%d B", as.integer(b)) else if (b < 1024^2) sprintf("%.1f kB", b / 1024) else if (b < 1024^3) sprintf("%.1f MB", b / 1024^2) else sprintf("%.1f GB", b / 1024^3)
+  # binary units, labelled as such (the hosted api names its plans 10 MiB, 1 GiB): one decimal,
+  # dropped when it is zero
+  unit <- if (b < 1024) 0 else if (b < 1024^2) 1 else if (b < 1024^3) 2 else 3
+  if (unit == 0) return(sprintf("%d B", as.integer(b)))
+  sprintf("%s %s", sub("\\.0$", "", sprintf("%.1f", b / 1024^unit)), c("KiB", "MiB", "GiB")[unit])
 }

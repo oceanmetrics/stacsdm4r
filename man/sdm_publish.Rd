@@ -43,7 +43,13 @@ sdm_publish(
 
 \item{validate}{whether to validate the catalog first}
 
-\item{dry_run}{do everything except writing to the target: returns what would be sent}
+\item{dry_run}{do everything except writing to the target: returns what would be sent. For
+\code{"hosted"} the sizes are then the client's estimate: each Item document and its files (a
+shared file once). The server stores a little more than is sent, because it adds the
+address, size and checksum of every stored file and the links of the Item, so the quota
+check before an upload adds 2 KiB an Item to the estimate. The server's figures are
+authoritative: after a publish, \code{items$bytes} and \code{quota} (\code{bytes}, \code{used}, \code{quota}) are
+those of its answers, and \code{quota$estimate} is \code{FALSE}.}
 
 \item{tries}{for \code{"hosted"}: how many times a request is sent while another publish or removal
 of the same account is in progress. The server takes one at a time for an account and
@@ -53,7 +59,9 @@ call stops with an error of class \code{sdm_api_publish_in_progress}. Default 3.
 }
 \value{
 list of class \code{sdm_published} with \code{target}, \code{kind} (\code{"static"}, \code{"api"} or
-\code{"hosted"}), \code{items} (data frame with \code{collection}, \code{id}, \code{bytes}, \code{href}), and for
+\code{"hosted"}), \code{items} (data frame with \code{collection}, \code{id}, \code{bytes}, \code{href}; for \code{"hosted"}
+\code{bytes} is the size the server stored, as its answer gives it, and in a dry run the
+client's estimate), and for
 \code{"hosted"} the \code{user}, the \code{responses} of the server (a list named by Item id), with
 \code{review = TRUE} the answers to the review submissions in \code{review} (named the same way), and
 the \code{quota} check. When the quota check fails nothing is sent and the error, of class
