@@ -13,27 +13,14 @@ read_schema <- function(key) {
   .cache[[slot]]
 }
 
-# compiled validator (ajv, through jsonvalidate) for a manifest key, cached. with `alias`, the
-# 1.0.0 schema as served at its second address: the same schema, naming that identifier
-schema_validator <- function(key, alias = FALSE) {
-  slot <- paste0("validator:", key, if (alias) "@alias")
+# compiled validator (ajv, through jsonvalidate) for a manifest key, cached
+schema_validator <- function(key) {
+  slot <- paste0("validator:", key)
   if (is.null(.cache[[slot]])) {
     read_schema(key)
-    path <- spec_path(spec_manifest()$schemas[[key]]$path)
-    .cache[[slot]] <- if (alias) {
-      text <- paste(readLines(path, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
-      jsonvalidate::json_validator(gsub(spec_manifest()$schemas[[key]]$id, SDM_1_0_0_ALIAS, text, fixed = TRUE), engine = "ajv")
-    } else {
-      jsonvalidate::json_validator(path, engine = "ajv")
-    }
+    .cache[[slot]] <- jsonvalidate::json_validator(spec_path(spec_manifest()$schemas[[key]]$path), engine = "ajv")
   }
   .cache[[slot]]
-}
-
-# whether a document names the 1.0.0 schema by its second address only
-uses_alias <- function(doc, key) {
-  ext <- unlist(doc$stac_extensions)
-  identical(key, "sdm-1.0.0") && SDM_1_0_0_ALIAS %in% ext && !spec_manifest()$schemas[[key]]$id %in% ext
 }
 
 # what a parsed document is
@@ -48,16 +35,40 @@ doc_kind <- function(doc) {
     "diagnostics")
 }
 
-# the bundled schema a stac document is validated against: the one whose identifier it lists in
-# stac_extensions (the newest, should it list several); a document that lists none is checked
-# against the current schema, which then reports the missing identifier
-choose_schema <- function(doc) {
-  ext  <- unlist(doc$stac_extensions)
+# identifiers of the released versions of the extension, named by schema key, newest first
+sdm_identifiers <- function() {
   keys <- paste0("sdm-", sdm_versions())
-  ids  <- lapply(stats::setNames(keys, keys), function(k) spec_manifest()$schemas[[k]]$id)
-  ids[["sdm-1.0.0"]] <- c(ids[["sdm-1.0.0"]], SDM_1_0_0_ALIAS)
-  hit  <- keys[vapply(ids, function(id) any(id %in% ext), logical(1))]
-  if (length(hit)) hit[1] else keys[1]
+  vapply(stats::setNames(keys, keys), function(k) spec_manifest()$schemas[[k]]$id, character(1))
+}
+
+# the bundled schema a stac document is validated against: the one whose identifier it lists in
+# stac_extensions (the newest, should it list several). NA when it lists none of them: the
+# specification forbids falling back to another version (conformance/README.md), so such a
+# document is not validated against any schema; see identifier_error()
+choose_schema <- function(doc) {
+  ids <- sdm_identifiers()
+  hit <- names(ids)[ids %in% as.character(unlist(doc$stac_extensions))]
+  if (length(hit)) hit[1] else NA_character_
+}
+
+# the one error of a document that names no identifier of a released version: at
+# /stac_extensions, saying what was found and which identifiers are known
+identifier_error <- function(doc) {
+  ext   <- as.character(unlist(doc$stac_extensions))
+  known <- paste(sdm_identifiers(), collapse = ", ")
+  looks <- ext[grepl("stac-sdm", ext, fixed = TRUE)]
+  msg <- if (length(looks)) {
+    sprintf("'%s' is not the identifier of a released version of the SDM extension; known identifiers: %s",
+            paste(looks, collapse = "', '"), known)
+  } else {
+    sprintf("stac_extensions names no identifier of the SDM extension; known identifiers: %s", known)
+  }
+  hint <- if (SDM_1_0_0_DOWNLOAD %in% looks) {
+    sprintf("%s is a download location of the 1.0.0 schema, not its identifier: use %s", SDM_1_0_0_DOWNLOAD, sdm_extension("1.0.0"))
+  } else {
+    "the document is not checked against another version of the schema"
+  }
+  finding("/stac_extensions", msg, "identifier", hint)
 }
 
 # an empty table of errors or advice
@@ -75,9 +86,8 @@ finding <- function(pointer, message, rule, hint = NA_character_) {
 # branch an anyOf of four places an sdm field can be, so a validator that lists every error also
 # lists those of the branches the document was never meant to match.
 schema_errors <- function(json, key, doc) {
-  alias <- uses_alias(doc, key)
-  v     <- schema_validator(key, alias)
-  res   <- v(json, verbose = TRUE, greedy = TRUE)
+  v   <- schema_validator(key)
+  res <- v(json, verbose = TRUE, greedy = TRUE)
   if (isTRUE(as.logical(res))) return(no_findings())
   e <- attr(res, "errors")
   p <- e$params
@@ -139,7 +149,7 @@ schema_errors <- function(json, key, doc) {
         msg <- "no entry carries a valid sdm: field"
       }
     } else if (keyword == "contains" && grepl("stac_extensions$", at)) {
-      msg <- sprintf("must contain the identifier %s", if (alias) SDM_1_0_0_ALIAS else spec_manifest()$schemas[[key]]$id)
+      msg <- sprintf("must contain the identifier %s", spec_manifest()$schemas[[key]]$id)
     } else if (keyword == "anyOf" && at == "" && kind == "collection") {
       msg <- "a Collection that declares the extension needs sdm: fields at the top level, in assets, in item_assets or in summaries"
     } else if (keyword == "anyOf" && at == "" && startsWith(key, "diagnostics")) {
@@ -180,10 +190,14 @@ length_errors <- function(bundle) {
 #' Validate a STAC document or a diagnostics bundle against the SDM extension
 #'
 #' Works offline with the JSON Schemas bundled from the specification. The schema is chosen from
-#' the identifier the document lists in `stac_extensions` (1.1.0, or 1.0.0 at either of its two
-#' addresses); a JSON object that is
-#' not a STAC document is treated as a diagnostics bundle, which is also checked for the rule
-#' JSON Schema cannot express (the arrays of one curve have equal length).
+#' the identifier the document lists in `stac_extensions`: that of 1.1.0 or that of 1.0.0 (see
+#' [sdm_extension()]). An Item or Collection that names neither is invalid at `/stac_extensions`
+#' and is not checked against another version, whether it names an unknown version of the
+#' extension (for example an unreleased one, or the address
+#' `https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json`, which is a download location of the
+#' 1.0.0 schema and not an identifier) or none at all. A JSON object that is not a STAC document
+#' is treated as a diagnostics bundle, which is also checked for the rule JSON Schema cannot
+#' express (the arrays of one curve have equal length).
 #'
 #' Two levels:
 #'
@@ -206,8 +220,8 @@ length_errors <- function(bundle) {
 #' @param x a document as a list (e.g. from [sdm_item()] or [sdm_read()]), a JSON string, a path
 #'   or a URL; or a directory holding a static catalog, of which every STAC document is validated
 #' @param level `"valid"` (default) or `"conformant"`
-#' @param schema `"auto"` (default) or a key of the bundled schemas: `"sdm-1.1.0"`, `"sdm-1.0.0"`,
-#'   `"diagnostics-1.1.0"`
+#' @param schema `"auto"` (default) or a key of the bundled schemas, to judge the document by
+#'   that schema whatever it names: `"sdm-1.1.0"`, `"sdm-1.0.0"`, `"diagnostics-1.1.0"`
 #' @param advice whether to compute advice
 #' @param base_url for `level = "conformant"`: the URL that the folder of the document (or the
 #'   directory `x`) is served from, so that assets with relative hrefs are also probed over HTTP
@@ -262,8 +276,9 @@ sdm_validate <- function(x, level = c("valid", "conformant"), schema = "auto", a
                     "catalog-no-fields")
   } else {
     key <- if (schema != "auto") schema else if (kind == "diagnostics") "diagnostics-1.1.0" else choose_schema(doc)
-    errors <- schema_errors(json, key, doc)
-    if (startsWith(key, "diagnostics")) {
+    # no identifier of a released version: invalid at /stac_extensions, and no other schema is tried
+    errors <- if (is.na(key)) identifier_error(doc) else schema_errors(json, key, doc)
+    if (!is.na(key) && startsWith(key, "diagnostics")) {
       kind <- "diagnostics"
       if (!nrow(errors)) errors <- length_errors(doc)
     }

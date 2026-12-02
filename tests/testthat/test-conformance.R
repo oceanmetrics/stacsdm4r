@@ -12,25 +12,24 @@ test_that("the bundled manifest lists the fixtures on disk, and nothing else", {
   expect_gte(nrow(fx), 62)
 })
 
-# one fixture is about a schema other than the one its own identifier selects: an Item that
-# names the 1.0.0 identifier, judged by the 1.1.0 schema (which rejects it at /stac_extensions).
-# chosen by its identifier it is a valid 1.0.0 Item.
-cross <- "invalid/item-missing-identifier.json"
-
+# the fixtures of the extension schemas (Items and Collections) are validated the way a user
+# validates them: the schema is chosen from stac_extensions. diagnostics bundles are recognised
+# by not being STAC documents.
 test_that("the schema is chosen from the document as the manifest says", {
-  for (i in which(fx$path != cross)) {
+  for (i in seq_len(nrow(fx))) {
     res <- sdm_validate(fx$file[i], advice = FALSE)
-    expect_identical(res$schema, fx$schema[i], info = fx$path[i])
+    if (is.na(res$schema)) {
+      # no released identifier: no schema is applied at all
+      expect_identical(res$errors$rule, "identifier", info = fx$path[i])
+    } else {
+      expect_identical(res$schema, fx$schema[i], info = fx$path[i])
+    }
   }
-  res <- sdm_validate(fx$file[fx$path == cross], advice = FALSE)
-  expect_identical(fx$schema[fx$path == cross], "sdm-1.1.0")
-  expect_identical(res$schema, "sdm-1.0.0")
-  expect_true(res$ok)
 })
 
 test_that("every fixture gets the verdict of the manifest, and invalid ones fail at error_pointer", {
   for (i in seq_len(nrow(fx))) {
-    res <- sdm_validate(fx$file[i], schema = fx$schema[i])
+    res <- sdm_validate(fx$file[i])
     expect_identical(res$ok, fx$valid[i], info = paste(fx$path[i], paste(res$errors$pointer, res$errors$message, collapse = "; ")))
     if (!fx$valid[i]) {
       expect_true(fx$error_pointer[i] %in% res$errors$pointer,
@@ -44,11 +43,19 @@ test_that("every fixture gets the verdict of the manifest, and invalid ones fail
   }
 })
 
+test_that("the schema the manifest names gives the same verdicts when it is passed explicitly", {
+  for (i in seq_len(nrow(fx))) {
+    res <- sdm_validate(fx$file[i], schema = fx$schema[i], advice = FALSE)
+    expect_identical(res$ok, fx$valid[i], info = fx$path[i])
+    if (!fx$valid[i]) expect_true(fx$error_pointer[i] %in% res$errors$pointer, info = fx$path[i])
+  }
+})
+
 test_that("verdicts are the same for a document read into R and written back", {
   # the round trip through lists must not change a verdict (arrays stay arrays, null stays null)
   for (i in seq_len(nrow(fx))) {
     doc <- sdm_read(fx$file[i])
-    res <- sdm_validate(doc, schema = fx$schema[i], advice = FALSE)
+    res <- sdm_validate(doc, advice = FALSE)
     expect_identical(res$ok, fx$valid[i], info = fx$path[i])
     if (!fx$valid[i]) expect_true(fx$error_pointer[i] %in% res$errors$pointer, info = fx$path[i])
   }
@@ -81,24 +88,64 @@ test_that("the examples of the specification are valid, and the reduced errors s
   expect_match(both$errors$message, "mutually exclusive")
 })
 
-test_that("a 1.0.0 document may name either address of the 1.0.0 schema", {
-  doc   <- sdm_read(fx$file[fx$path == "valid/item-v1.0.0.json"])
-  alias <- "https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json"
+# regression: the identifier rule of conformance/README.md (specification commit 1eebdba) ----
+test_that("an unknown stac-sdm identifier is invalid at /stac_extensions, with no fallback to another version", {
+  f   <- fx$file[fx$path == "invalid/item-missing-identifier.json"]
+  doc <- sdm_read(f)
+  expect_identical(unlist(doc$stac_extensions), "https://oceanmetrics.io/stac-sdm/v9.9.9/schema.json")
+  res <- sdm_validate(f)
+  expect_false(res$ok)
+  expect_identical(res$level, "invalid")
+  expect_true(is.na(res$schema))
+  # one error, and it is about the identifier: nothing was judged by a schema the document did not name
+  expect_identical(res$errors$pointer, "/stac_extensions")
+  expect_identical(res$errors$rule, "identifier")
+  expect_match(res$errors$message, "v9.9.9/schema.json' is not the identifier of a released version", fixed = TRUE)
+  expect_match(res$errors$message, sdm_extension("1.1.0"), fixed = TRUE)
+  expect_match(res$errors$message, sdm_extension("1.0.0"), fixed = TRUE)
+  # the fixture is otherwise a sound 1.1.0 Item: with a released identifier it is valid
+  doc$stac_extensions <- list(sdm_extension("1.1.0"))
+  expect_true(sdm_validate(doc)$ok)
+  # the same holds for content that only 1.0.0 would reject: an unknown identifier never selects 1.1.0
+  rich <- sdm_read(fx$file[fx$path == "valid/item-v1.0.0.json"])
+  rich$properties[["sdm:response_type"]] <- "richness"
+  rich$stac_extensions <- list("https://oceanmetrics.io/stac-sdm/v9.9.9/schema.json")
+  expect_identical(sdm_validate(rich)$errors$pointer, "/stac_extensions")
+})
+
+test_that("sdm: fields without any stac-sdm identifier are invalid at /stac_extensions", {
+  doc <- sdm_read(fx$file[fx$path == "valid/item-v1.0.0.json"])
+  for (ext in list(list(), list("https://stac-extensions.github.io/projection/v2.0.0/schema.json"), NULL)) {
+    doc$stac_extensions <- ext
+    res <- sdm_validate(doc)
+    expect_false(res$ok)
+    expect_true(is.na(res$schema))
+    expect_identical(res$errors$pointer, "/stac_extensions")
+    expect_identical(res$errors$rule, "identifier")
+    expect_match(res$errors$message, "names no identifier of the SDM extension; known identifiers:", fixed = TRUE)
+  }
+  coll <- sdm_read(fx$file[fx$path == "valid/collection-v1.0.0.json"])
+  coll$stac_extensions <- list()
+  expect_identical(sdm_validate(coll)$errors$pointer, "/stac_extensions")
+})
+
+test_that("the download location of the 1.0.0 schema is not an identifier", {
+  doc      <- sdm_read(fx$file[fx$path == "valid/item-v1.0.0.json"])
+  download <- "https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json"
   expect_identical(unlist(doc$stac_extensions), sdm_extension("1.0.0"))
-  doc$stac_extensions <- list(alias)
+  expect_true(sdm_validate(doc)$ok)
+  doc$stac_extensions <- list(download)
   res <- sdm_validate(doc)
-  expect_true(res$ok)
-  expect_identical(res$schema, "sdm-1.0.0")
-  # still the 1.0.0 rules: a 1.1.0 response type is rejected under either address
-  doc$properties[["sdm:response_type"]] <- "richness"
-  bad <- sdm_validate(doc)
-  expect_false(bad$ok)
-  expect_identical(bad$errors$pointer, "/properties/sdm:response_type")
-  # the alias does not satisfy the 1.1.0 schema
-  expect_false(sdm_validate(doc, schema = "sdm-1.1.0")$ok)
-  # an unknown address of the extension selects the current schema, which reports it
-  doc$stac_extensions <- list("https://example.org/stac-sdm/v9.9.9/schema.json")
-  unknown <- sdm_validate(doc)
-  expect_identical(unknown$schema, "sdm-1.1.0")
-  expect_true("/stac_extensions" %in% unknown$errors$pointer)
+  expect_false(res$ok)
+  expect_identical(res$errors$pointer, "/stac_extensions")
+  expect_identical(res$errors$rule, "identifier")
+  expect_match(res$errors$hint, "download location of the 1.0.0 schema, not its identifier", fixed = TRUE)
+  expect_match(res$errors$hint, sdm_extension("1.0.0"), fixed = TRUE)
+  # judged by the 1.0.0 schema explicitly, its own stac_extensions rule says the same
+  expect_identical(sdm_validate(doc, schema = "sdm-1.0.0")$errors$pointer, "/stac_extensions")
+  # next to the real identifier it is one more entry of the list, and harmless
+  doc$stac_extensions <- list(download, sdm_extension("1.0.0"))
+  both <- sdm_validate(doc)
+  expect_true(both$ok)
+  expect_identical(both$schema, "sdm-1.0.0")
 })

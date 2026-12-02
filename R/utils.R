@@ -32,9 +32,9 @@ MEDIA_TYPES <- c(
   r       = "text/plain",
   txt     = "text/plain")
 
-# a second address of the 1.0.0 schema: a 1.0.0 document may name either. the specification's
-# README lists only the historical identifier (the one the 1.0.0 schema's own `const` names)
-SDM_1_0_0_ALIAS <- "https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json"
+# where a copy of the 1.0.0 schema can be downloaded. it is not an identifier: a document that
+# names it in stac_extensions does not declare the extension (specification, conformance/README.md)
+SDM_1_0_0_DOWNLOAD <- "https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json"
 
 # the four fields required on every sdm item and on a collection with top-level sdm fields
 SDM_REQUIRED <- c("sdm:response_type", "sdm:method", "sdm:source_authority", "sdm:temporal_interval")
