@@ -223,11 +223,61 @@ test_that("advice: uncertainty assets name their statistic, their data asset and
   expect_true("uncertainty-of" %in% rules(sdm_validate(two)))
   wrong <- fx_item(assets = list(data = asset(), se = asset(roles = "uncertainty", uncertainty_type = "se", of = "mean")))
   expect_true("of-unknown" %in% rules(sdm_validate(wrong)))
-  ci <- function(title) fx_item(assets = list(data = asset(), lo = asset(roles = "uncertainty", uncertainty_type = "ci_lower", of = "data", title = title)))
-  expect_true("uncertainty-level" %in% rules(sdm_validate(ci("Lower bound"))))
-  expect_false("uncertainty-level" %in% rules(sdm_validate(ci("Lower bound of the 95% interval"))))
   ok <- fx_item(assets = list(data = asset(), se = asset(roles = "uncertainty", uncertainty_type = "se", of = "data")))
   expect_false(any(grepl("^uncertainty|^of-", rules(sdm_validate(ok)))))
+})
+
+test_that("advice: an interval bound or a quantile states its level in sdm:uncertainty_level", {
+  unc <- function(type, ...) fx_item(assets = list(data = asset(), u = asset(roles = "uncertainty", uncertainty_type = type, of = "data", ...)))
+  for (type in c("ci_lower", "ci_upper", "quantile")) {
+    v <- sdm_validate(unc(type, title = "Bound of the 95% interval"))
+    expect_true(v$ok)
+    expect_true("uncertainty-level" %in% rules(v), info = type)
+    expect_equal(v$advice$pointer[v$advice$rule == "uncertainty-level"], "/assets/u")
+    expect_false("uncertainty-level" %in% rules(sdm_validate(unc(type, uncertainty_level = 0.95))), info = type)
+  }
+  expect_match(sdm_validate(unc("quantile"))$advice$hint[1], "probability of the quantile", fixed = TRUE)
+  # the level does not apply to the other types: advice, not an error
+  for (type in c("se", "sd", "cv", "range")) {
+    v <- sdm_validate(unc(type, uncertainty_level = 0.95))
+    expect_true(v$ok, info = type)
+    expect_true("uncertainty-level-not-applicable" %in% rules(v), info = type)
+    expect_equal(v$advice$pointer[v$advice$rule == "uncertainty-level-not-applicable"], "/assets/u/sdm:uncertainty_level")
+    expect_false(any(grepl("^uncertainty-level", rules(sdm_validate(unc(type))))), info = type)
+  }
+  # nor to an asset that names no type
+  bare <- fx_item(assets = list(data = asset(uncertainty_level = 0.9)))
+  expect_true(sdm_validate(bare)$ok)
+  expect_true("uncertainty-level-not-applicable" %in% rules(sdm_validate(bare)))
+})
+
+test_that("advice: a table asset names the column that holds its value", {
+  tab <- function(...) sdm_asset("https://example.org/sdm/cells.parquet", spatial_key = sdm_spatial_key("h3", "h3", 5), ...)
+  cols <- list(list(name = "h3", type = "string"), list(name = "density", type = "double"))
+  v <- sdm_validate(fx_item(assets = list(data = tab(`table:columns` = cols))))
+  expect_true(v$ok)
+  expect_true("value-column" %in% rules(v))
+  expect_equal(v$advice$pointer[v$advice$rule == "value-column"], "/assets/data")
+  expect_match(v$advice$hint[v$advice$rule == "value-column"], "one of h3, density", fixed = TRUE)
+  expect_false(any(grepl("^value-column", rules(sdm_validate(fx_item(assets = list(data = tab(`table:columns` = cols, value_column = "density"))))))))
+  # the name should be one of table:columns
+  v <- sdm_validate(fx_item(assets = list(data = tab(`table:columns` = cols, value_column = "dens"))))
+  expect_true(v$ok)
+  expect_equal(v$advice$pointer[v$advice$rule == "value-column-unknown"], "/assets/data/sdm:value_column")
+  # an uncertainty column of the same file is asked for too; a geoparquet without a spatial key as well
+  pq <- sdm_asset("https://example.org/sdm/range.parquet", roles = "uncertainty", uncertainty_type = "se", of = "data")
+  expect_equal(sum(rules(sdm_validate(fx_item(assets = list(data = tab(), se = pq)))) == "value-column"), 2)
+  # not a raster, not a table with another role, and not a 1.0.0 document
+  expect_false("value-column" %in% rules(sdm_validate(fx_item())))
+  meta <- sdm_asset("https://example.org/sdm/taxa.parquet", roles = "taxa")
+  expect_false("value-column" %in% rules(sdm_validate(fx_item(assets = list(data = asset(), taxa = meta)))))
+  old <- fx_item(sdm_version = "1.0.0", props = sdm_props("suitability", "gam", "x", version = "1.0.0"),
+                 assets = list(data = sdm_asset("https://example.org/sdm/range.parquet", version = "1.0.0")))
+  expect_false("value-column" %in% rules(sdm_validate(old)))
+  # the examples of the specification that use tables raise neither piece of advice
+  for (ex in c("item-h3-zonal.json", "item-range-polygons.json")) {
+    expect_false(any(grepl("^value-column|^uncertainty-level", rules(sdm_validate(sdm_example(ex))))), info = ex)
+  }
 })
 
 test_that("advice: diagnostic, predictor and report assets say what they are", {

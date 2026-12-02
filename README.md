@@ -127,22 +127,40 @@ sdm_validate(item)$errors[, c("pointer", "message")]
 ```
 
 Values keyed to H3 cells need no geometry column; `sdm:spatial_key` says where the geometry comes
-from.
+from and `sdm:value_column` which column holds the value. A value and its uncertainty in one
+file are listed as assets that share its `href`, one per column.
 
 
 ``` r
 cells <- sdm_keyed_table(
-  data.frame(h3 = c("85283473fffffff", "85283477fffffff"), density = c(0.12, 0.31)),
+  data.frame(h3 = c("85283473fffffff", "85283477fffffff"), density = c(0.12, 0.31),
+             lo = c(0.08, 0.22), hi = c(0.17, 0.41)),
   key = "h3", scheme = "h3", resolution = 5,
-  descriptions = c(h3 = "H3 cell index", density = "animals per square kilometre"))
-str(cells$asset[c("type", "sdm:spatial_key", "table:row_count")])
-#> List of 3
-#>  $ type           : chr "application/vnd.apache.parquet"
-#>  $ sdm:spatial_key:List of 3
+  descriptions = c(h3 = "H3 cell index", density = "animals per square kilometre"),
+  value_column = "density",
+  uncertainty  = list(lo = list(type = "ci_lower", level = 0.95),
+                      hi = list(type = "ci_upper", level = 0.95)))
+str(cells$asset[c("type", "sdm:spatial_key", "sdm:value_column", "table:row_count")])
+#> List of 4
+#>  $ type            : chr "application/vnd.apache.parquet"
+#>  $ sdm:spatial_key :List of 3
 #>   ..$ column    : chr "h3"
 #>   ..$ scheme    : chr "h3"
 #>   ..$ resolution: int 5
-#>  $ table:row_count: int 2
+#>  $ sdm:value_column: chr "density"
+#>  $ table:row_count : int 2
+str(lapply(cells$assets[-1], `[`, c("sdm:value_column", "sdm:uncertainty_type", "sdm:uncertainty_level", "sdm:of")))
+#> List of 2
+#>  $ data_lo:List of 4
+#>   ..$ sdm:value_column     : chr "lo"
+#>   ..$ sdm:uncertainty_type : chr "ci_lower"
+#>   ..$ sdm:uncertainty_level: num 0.95
+#>   ..$ sdm:of               : chr "data"
+#>  $ data_hi:List of 4
+#>   ..$ sdm:value_column     : chr "hi"
+#>   ..$ sdm:uncertainty_type : chr "ci_upper"
+#>   ..$ sdm:uncertainty_level: num 0.95
+#>   ..$ sdm:of               : chr "data"
 ```
 
 Diagnostics from a fitted model (`maxnet`, a `maxent.jar` model of `dismo` or `predicts`,
@@ -236,8 +254,8 @@ fixtures <- sdm_conformance()
 table(valid = fixtures$valid, schema = fixtures$schema)
 #>        schema
 #> valid   diagnostics-1.1.0 sdm-1.0.0 sdm-1.1.0
-#>   FALSE                 6         4        37
-#>   TRUE                  2         2        11
+#>   FALSE                 6         4        43
+#>   TRUE                  2         2        13
 ```
 
 ## Limits to know
@@ -248,10 +266,6 @@ Known gaps of the specification, which the package reports and does not work aro
   glacial maximum at -21000) has no representation: `sdm:env_datetime` holds RFC 3339
   date-times. `sdm_props()` refuses such a year with an error of class `sdm_no_representation`
   and does not write it; leave the field unset and name the period in `sdm:method_detail`.
-- A keyed table cannot say which column holds the value: the extension has no field for it, so
-  `sdm_keyed_table()` only describes the columns in `table:columns`.
-- An uncertainty asset of type `ci_lower`, `ci_upper` or `quantile` cannot state its level in a
-  field; `sdm_validate()` advises putting it in the asset title or description.
 - `sdm:temporal_interval` has no `weekly` or `daily` value.
 
 Other limits:

@@ -11,7 +11,10 @@ sdm_polygons(
   layer = name,
   pmtiles = TRUE,
   min_zoom = 0,
-  max_zoom = NULL
+  max_zoom = NULL,
+  value_column = NULL,
+  uncertainty = NULL,
+  asset_key = "data"
 )
 }
 \arguments{
@@ -27,12 +30,27 @@ sdm_polygons(
 tiler is available, \code{FALSE} writes GeoParquet only}
 
 \item{min_zoom, max_zoom}{zoom range of the tiles; \code{max_zoom = NULL} lets the tiler choose}
+
+\item{value_column}{name of the column that holds the value (\code{sdm:value_column}), or several:
+the file is then listed once per value column, as assets that share its \code{href}}
+
+\item{uncertainty}{which value columns are an uncertainty of another, named by column: the
+\code{sdm:uncertainty_type} alone (\code{c(se = "se")}), or a list with \code{type} and optionally \code{level}
+(\code{sdm:uncertainty_level}), \code{of} (the value column it qualifies; default the first that is
+not an uncertainty) and \code{title}, e.g.
+\code{list(lo = list(type = "ci_lower", level = 0.95), hi = list(type = "ci_upper", level = 0.95))}}
+
+\item{asset_key}{key of the data asset in \code{assets}}
 }
 \value{
 list with \code{parquet} and \code{pmtiles} (each a list with \code{path} and \code{bytes}; \code{pmtiles} is
 \code{NULL} when not written), \code{bbox}, \code{layer}, \code{tiler}, and ready-made STAC pieces: \code{asset} (the
 \code{data} asset with \code{table:columns}, \code{table:primary_geometry}, \code{table:row_count}, \code{proj:code},
-size and checksum) and \code{link} (the web-map-links \code{pmtiles} link)
+size, checksum and, when given, \code{sdm:value_column}), \code{assets} (every asset of the file,
+named by key: \code{asset} under \code{asset_key}, or one per value column as \verb{<asset_key>_<column>}
+when several hold a value, and each uncertainty column as \verb{<key of its data asset>_<column>}
+with \code{sdm:uncertainty_type}, \code{sdm:of} and \code{sdm:uncertainty_level}; pass it as the \code{assets}
+of \code{\link[=sdm_item]{sdm_item()}}) and \code{link} (the web-map-links \code{pmtiles} link)
 }
 \description{
 The representation of the extension for custom polygons, such as expert ranges: the

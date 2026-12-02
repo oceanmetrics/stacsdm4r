@@ -11,7 +11,10 @@ sdm_keyed_table(
   resolution = NULL,
   href = NULL,
   path = tempfile(fileext = ".parquet"),
-  descriptions = NULL
+  descriptions = NULL,
+  value_column = NULL,
+  uncertainty = NULL,
+  asset_key = "data"
 )
 }
 \arguments{
@@ -30,11 +33,23 @@ object is refused, because a keyed table has no geometry}
 \item{path}{Parquet file to write}
 
 \item{descriptions}{named character vector or list: a description for each column}
+
+\item{value_column}{name of the column that holds the value (\code{sdm:value_column}), or several:
+the file is then listed once per value column, as assets that share its \code{href}}
+
+\item{uncertainty}{which value columns are an uncertainty of another, named by column: the
+\code{sdm:uncertainty_type} alone (\code{c(se = "se")}), or a list with \code{type} and optionally \code{level}
+(\code{sdm:uncertainty_level}), \code{of} (the value column it qualifies; default the first that is
+not an uncertainty) and \code{title}, e.g.
+\code{list(lo = list(type = "ci_lower", level = 0.95), hi = list(type = "ci_upper", level = 0.95))}}
+
+\item{asset_key}{key of the data asset in \code{assets}}
 }
 \value{
-list with \code{path}, \code{bytes}, \code{spatial_key} (the \code{sdm:spatial_key} object) and \code{asset}
-(the \code{data} asset with \code{sdm:spatial_key}, \code{table:columns}, \code{table:row_count}, size and
-checksum)
+list with \code{path}, \code{bytes}, \code{spatial_key} (the \code{sdm:spatial_key} object), \code{asset}
+(the \code{data} asset with \code{sdm:spatial_key}, \code{table:columns}, \code{table:row_count}, size,
+checksum and, when given, \code{sdm:value_column}) and \code{assets} (every asset of the file, named
+by key, as \code{\link[=sdm_polygons]{sdm_polygons()}} returns them; pass it as the \code{assets} of \code{\link[=sdm_item]{sdm_item()}})
 }
 \description{
 The representation of the extension for cells or places whose geometry already exists
@@ -43,15 +58,23 @@ The table has no geometry column; \code{sdm:spatial_key} names the identifier co
 where the geometry comes from.
 }
 \details{
-The extension has no field that names the column holding the value, so describe the columns
-with \code{descriptions}, which are written to \code{table:columns}.
+Name the column that holds the value with \code{value_column} (\code{sdm:value_column}), and describe
+the columns with \code{descriptions}, which are written to \code{table:columns}. A table that holds a
+value and its uncertainty as columns is one file listed as several assets: give every value
+column, and say in \code{uncertainty} which of them qualify another.
 }
 \examples{
 \dontshow{if (requireNamespace("arrow", quietly = TRUE)) withAutoprint(\{ # examplesIf}
-df  <- data.frame(h3 = c("85283473fffffff", "85283477fffffff"), value = c(0.12, 0.31))
+df  <- data.frame(h3 = c("85283473fffffff", "85283477fffffff"), value = c(0.12, 0.31),
+  lo = c(0.08, 0.22), hi = c(0.17, 0.41))
 out <- sdm_keyed_table(df, key = "h3", scheme = "h3", resolution = 5,
-  descriptions = c(h3 = "H3 cell index", value = "mean density (animals_km2)"))
+  descriptions = c(h3 = "H3 cell index", value = "mean density (animals_km2)"),
+  value_column = "value",
+  uncertainty  = list(lo = list(type = "ci_lower", level = 0.95),
+                      hi = list(type = "ci_upper", level = 0.95)))
 str(out$spatial_key)
+names(out$assets)
+out$assets$data_lo[c("roles", "sdm:value_column", "sdm:uncertainty_level", "sdm:of")]
 \dontshow{\}) # examplesIf}
 }
 \concept{convert}

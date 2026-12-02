@@ -16,6 +16,17 @@ documents written for 1.0.0.
   bounded by definition (a threshold, `cloglog`, `logistic`, a probability). It no longer takes
   it from `prediction$continuous$minVal` and `maxVal`, which are observed extrema (in some tools
   the values at the occurrence points), not the nominal domain the field holds.
+- **Value column and uncertainty level** (specification `311fba4`): `sdm_asset()` takes
+  `value_column` (`sdm:value_column`, the column of a table asset that holds its value) and
+  `uncertainty_level` (`sdm:uncertainty_level`, the level of a `ci_lower` or `ci_upper` bound or
+  the probability of a `quantile`, between 0 and 1). `sdm_keyed_table()` and `sdm_polygons()`
+  take `value_column`, `uncertainty` and `asset_key`, and return `assets`: one asset per value
+  column, all with the `href` of the one file, the uncertainty columns with
+  `sdm:uncertainty_type`, `sdm:of` and `sdm:uncertainty_level`. `sdm_validate()` advises (it
+  is not an error) when a table asset with role `data` or `uncertainty` has no
+  `sdm:value_column` or names a column that is not in `table:columns`, when a `ci_lower`,
+  `ci_upper` or `quantile` asset has no `sdm:uncertainty_level`, and when the level is given
+  for a type it does not apply to.
 - **Versions**: `version` (`"1.1.0"` default, or `"1.0.0"`) on `sdm_props()`, `sdm_taxon()` and
   `sdm_asset()` chooses the schema the fields are checked against; `sdm_item()` and
   `sdm_collection()` take it as `sdm_version` (their `version` is the version of the document,

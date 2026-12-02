@@ -12,6 +12,8 @@ sdm_asset(
   type = sdm_media_type(href),
   path = NULL,
   ...,
+  value_column = NULL,
+  uncertainty_level = NULL,
   version = "1.1.0"
 )
 }
@@ -33,6 +35,17 @@ sdm_asset(
 (\code{uncertainty_type = "se"}, \code{of = "data"}, \code{diagnostic = "roc"}, \code{predictor = "depth"},
 \code{report_standard = "odmap"}, \code{spatial_key = sdm_spatial_key(...)}, \code{month = 2},
 \code{season = "winter"}); a namespaced name such as \code{"raster:bands"} passes through}
+
+\item{value_column}{for a table asset (GeoParquet, or Parquet keyed by \code{sdm:spatial_key}): the
+one column that holds the value the asset stands for (\code{sdm:value_column}). A table with
+several value columns, such as a mean and its uncertainty, is listed as several assets with
+the same \code{href} and a different \code{value_column} each; \code{\link[=sdm_keyed_table]{sdm_keyed_table()}} and
+\code{\link[=sdm_polygons]{sdm_polygons()}} build them. Since 1.1.0.}
+
+\item{uncertainty_level}{for an uncertainty asset of type \code{ci_lower} or \code{ci_upper}: the level
+of the interval (\code{0.95}); of type \code{quantile}: the probability of the quantile (\code{0.05}). A
+proportion greater than 0 and less than 1 (\code{sdm:uncertainty_level}); it does not apply to
+\code{se}, \code{sd}, \code{cv} or \code{range}. Since 1.1.0.}
 
 \item{version}{version of the extension to check the \verb{sdm:} fields against: \code{"1.1.0"}
 (default) or \code{"1.0.0"}}

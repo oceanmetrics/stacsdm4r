@@ -166,6 +166,15 @@ sdm_link <- function(rel, href, type = NULL, title = NULL, ...) {
 #'   (`uncertainty_type = "se"`, `of = "data"`, `diagnostic = "roc"`, `predictor = "depth"`,
 #'   `report_standard = "odmap"`, `spatial_key = sdm_spatial_key(...)`, `month = 2`,
 #'   `season = "winter"`); a namespaced name such as `"raster:bands"` passes through
+#' @param value_column for a table asset (GeoParquet, or Parquet keyed by `sdm:spatial_key`): the
+#'   one column that holds the value the asset stands for (`sdm:value_column`). A table with
+#'   several value columns, such as a mean and its uncertainty, is listed as several assets with
+#'   the same `href` and a different `value_column` each; [sdm_keyed_table()] and
+#'   [sdm_polygons()] build them. Since 1.1.0.
+#' @param uncertainty_level for an uncertainty asset of type `ci_lower` or `ci_upper`: the level
+#'   of the interval (`0.95`); of type `quantile`: the probability of the quantile (`0.05`). A
+#'   proportion greater than 0 and less than 1 (`sdm:uncertainty_level`); it does not apply to
+#'   `se`, `sd`, `cv` or `range`. Since 1.1.0.
 #' @param version version of the extension to check the `sdm:` fields against: `"1.1.0"`
 #'   (default) or `"1.0.0"`
 #' @return a named list
@@ -175,11 +184,12 @@ sdm_link <- function(rel, href, type = NULL, title = NULL, ...) {
 #' @export
 #' @concept assemble
 sdm_asset <- function(href, roles = "data", title = NULL, description = NULL,
-                      type = sdm_media_type(href), path = NULL, ..., version = "1.1.0") {
+                      type = sdm_media_type(href), path = NULL, ..., value_column = NULL,
+                      uncertainty_level = NULL, version = "1.1.0") {
   stopifnot(is_string(href), is.character(roles), length(roles) >= 1)
   version <- check_version(version)
   if (is.null(path) && !is_url(href) && file.exists(href) && !dir.exists(href)) path <- href
-  extra <- sdm_names(list(...))
+  extra <- sdm_names(c(list(...), compact(list(value_column = value_column, uncertainty_level = uncertainty_level))))
   for (f in intersect(c("sdm:month", "sdm:h3_resolution"), names(extra))) {
     v <- extra[[f]]
     if (is.numeric(v) && all(v == round(v))) extra[[f]] <- as.integer(v)

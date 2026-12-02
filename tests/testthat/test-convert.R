@@ -270,3 +270,104 @@ test_that("places need an href; the key must exist and be complete; geometry is 
   skip_if_not_installed("sf")
   expect_error(sdm_keyed_table(fx_sf(), "season", "places"), "no geometry column")
 })
+
+# value columns ----
+test_that("a keyed table names its value column, and lists a value and its uncertainty as assets of one file", {
+  skip_if_not_installed("arrow")
+  df <- data.frame(h3 = c("85283473fffffff", "85283477fffffff"), value = c(0.12, 0.31), lo = c(0.08, 0.22),
+                   hi = c(0.17, 0.41), se = c(0.02, 0.05))
+  one <- sdm_keyed_table(df, "h3", "h3", 5, path = file.path(fx_dir(), "cells.parquet"), value_column = "value")
+  expect_equal(one$asset[["sdm:value_column"]], "value")
+  expect_named(one$assets, "data")
+  expect_identical(one$assets$data, one$asset)
+  # without it nothing changes
+  none <- sdm_keyed_table(df, "h3", "h3", 5)
+  expect_null(none$asset[["sdm:value_column"]])
+  expect_named(none$assets, "data")
+
+  out <- sdm_keyed_table(df, "h3", "h3", 5, path = file.path(fx_dir(), "cells.parquet"), value_column = "value", asset_key = "h3",
+                         uncertainty = list(lo = list(type = "ci_lower", level = 0.95), hi = list(type = "ci_upper", level = 0.95), se = "se"))
+  expect_named(out$assets, c("h3", "h3_lo", "h3_hi", "h3_se"))
+  expect_identical(out$asset, out$assets$h3)
+  # one file: the same href, size and checksum, and the same spatial key
+  expect_length(unique(vapply(out$assets, `[[`, "", "href")), 1)
+  expect_length(unique(vapply(out$assets, `[[`, "", "file:checksum")), 1)
+  expect_true(all(vapply(out$assets, function(a) identical(a[["sdm:spatial_key"]], out$spatial_key), logical(1))))
+  expect_equal(unname(vapply(out$assets, `[[`, "", "sdm:value_column")), c("value", "lo", "hi", "se"))
+  expect_equal(out$assets$h3$roles, list("data"))
+  lo <- out$assets$h3_lo
+  expect_equal(lo$roles, list("uncertainty"))
+  expect_equal(lo[c("sdm:uncertainty_type", "sdm:uncertainty_level", "sdm:of")],
+               list(`sdm:uncertainty_type` = "ci_lower", `sdm:uncertainty_level` = 0.95, `sdm:of` = "h3"))
+  # the level is only where it applies; the columns are described once, on the data asset
+  expect_null(out$assets$h3_se[["sdm:uncertainty_level"]])
+  expect_equal(out$assets$h3_se[["sdm:uncertainty_type"]], "se")
+  expect_false(is.null(out$assets$h3[["table:columns"]]))
+  expect_null(lo[["table:columns"]])
+  # an Item of them is valid, gets no advice on these fields, and is written with one copy of the file
+  item <- sdm_item("example-cells", sdm_props("density", "density_surface_model", "x"), out$assets,
+                   bbox = c(-125, 30, -115, 40), datetime = "2024-01-01")
+  v <- sdm_validate(item)
+  expect_true(v$ok)
+  expect_false(any(grepl("^value-column|^uncertainty", v$advice$rule)))
+  dir <- fx_dir()
+  sdm_write_catalog(dir, sdm_collection("example", "Cells", list(item)), list(item), index = FALSE)
+  written <- sdm_read(file.path(dir, "example/items/example-cells.json"))
+  expect_equal(unique(vapply(written$assets, `[[`, "", "href")), "./cells.parquet")
+  expect_equal(sdm_validate(dir, level = "conformant", rashid = "never")$level, "conformant")
+})
+
+test_that("several value columns are several data assets; of says which one an uncertainty qualifies", {
+  skip_if_not_installed("arrow")
+  df  <- data.frame(place = c("a", "b"), mean = c(1, 2), median = c(1.5, 2.5), mean_sd = c(0.1, 0.2), median_sd = c(0.3, 0.4))
+  out <- sdm_keyed_table(df, "place", "places", href = "https://example.org/places.parquet", value_column = c("mean", "median"),
+                         uncertainty = list(mean_sd = "sd", median_sd = list(type = "sd", of = "median", title = "SD of the median")))
+  expect_named(out$assets, c("data_mean", "data_median", "data_mean_mean_sd", "data_median_median_sd"))
+  expect_equal(out$assets$data_mean_mean_sd[["sdm:of"]], "data_mean")
+  expect_equal(out$assets$data_median_median_sd[["sdm:of"]], "data_median")
+  expect_equal(out$assets$data_median_median_sd$title, "SD of the median")
+  expect_identical(out$asset, out$assets$data_mean)
+  expect_true(sdm_validate(sdm_item("x", sdm_props("density", "gam", "x"), out$assets, datetime = "2024-01-01"))$ok)
+  # wrong input is refused before a file is written
+  f <- file.path(fx_dir(), "never.parquet")
+  kt <- function(...) sdm_keyed_table(df, "place", "places", href = "https://example.org/places.parquet", path = f, ...)
+  expect_error(kt(value_column = "density"), "names no column of the table: density")
+  expect_error(kt(value_column = "place"), "names no column of the table: place")
+  expect_error(kt(uncertainty = c(mean_sd = "sd")), "every value column is an uncertainty")
+  expect_error(kt(value_column = "mean", uncertainty = list(mean_sd = list(type = "sd", of = "median"))), "`of` must be a value column")
+  expect_error(kt(value_column = "mean", uncertainty = list(mean_sd = list(type = "variance"))), "uncertainty_type", class = "sdm_invalid")
+  expect_error(kt(value_column = "mean", uncertainty = list(mean_sd = list(type = "ci_lower", level = 95))), "uncertainty_level", class = "sdm_invalid")
+  expect_error(kt(value_column = "mean", uncertainty = list("sd")), "named by column")
+  expect_error(kt(value_column = "mean", uncertainty = list(mean_sd = list(kind = "sd"))), "each entry of `uncertainty`")
+  expect_false(file.exists(f))
+})
+
+test_that("polygons name their value column and list an uncertainty column of the same file", {
+  skip_if_not_installed("sf")
+  skip_if_not_installed("arrow")
+  x <- fx_sf()
+  x$suitability <- seq(0.2, 0.8, length.out = nrow(x))
+  x$q05         <- x$suitability - 0.1
+  out <- sdm_polygons(x, fx_dir(), name = "range", pmtiles = FALSE, value_column = "suitability",
+                      uncertainty = list(q05 = list(type = "quantile", level = 0.05)))
+  expect_named(out$assets, c("data", "data_q05"))
+  expect_identical(out$asset, out$assets$data)
+  expect_equal(out$asset[["sdm:value_column"]], "suitability")
+  expect_equal(out$asset[["table:primary_geometry"]], "geometry")
+  q <- out$assets$data_q05
+  expect_equal(q[c("sdm:uncertainty_type", "sdm:uncertainty_level", "sdm:of", "sdm:value_column")],
+               list(`sdm:uncertainty_type` = "quantile", `sdm:uncertainty_level` = 0.05, `sdm:of` = "data", `sdm:value_column` = "q05"))
+  expect_equal(q$href, out$asset$href)
+  expect_equal(q[["table:primary_geometry"]], "geometry")
+  item <- sdm_item("example-range", sdm_props("suitability", "expert_range", "x"), out$assets, bbox = out$bbox, datetime = "2024-01-01")
+  v <- sdm_validate(item)
+  expect_true(v$ok)
+  expect_false(any(grepl("^value-column|^uncertainty", v$advice$rule)))
+  # the geometry and bbox columns hold no value; without the argument the asset is as before
+  expect_error(sdm_polygons(x, fx_dir(), pmtiles = FALSE, value_column = "geometry"), "names no column of the table")
+  plain <- sdm_polygons(x, fx_dir(), pmtiles = FALSE)
+  expect_null(plain$asset[["sdm:value_column"]])
+  expect_named(plain$assets, "data")
+  expect_true("value-column" %in% sdm_validate(sdm_item("p", sdm_props("range", "expert_range", "x"), plain$assets,
+                                                        bbox = plain$bbox, datetime = "2024-01-01"))$advice$rule)
+})

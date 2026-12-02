@@ -573,10 +573,31 @@ sdm_advice <- function(doc, kind, key = NA_character_, source = NULL) {
     if (!is.null(a[["sdm:of"]]) && !a[["sdm:of"]] %in% akeys) {
       add("of-unknown", paste0(at, "/sdm:of"), sprintf("sdm:of names the asset '%s', which this document does not have", a[["sdm:of"]]))
     }
-    if (isTRUE(a[["sdm:uncertainty_type"]] %in% c("ci_lower", "ci_upper", "quantile")) &&
-        !grepl("[0-9]", paste(a$title %||% "", a$description %||% ""))) {
-      add("uncertainty-level", at, "state the level of the interval or quantile (for example 95%)",
-          "in the asset title or description: the extension has no field for it")
+    # the asset fields came with 1.1.0: no advice to add one to a document of 1.0.0, whose
+    # schema would refuse it
+    since_1_1 <- !identical(key, "sdm-1.0.0")
+    utype     <- a[["sdm:uncertainty_type"]]
+    leveled   <- isTRUE(utype %in% UNCERTAINTY_LEVELED)
+    if (leveled && is.null(a[["sdm:uncertainty_level"]])) {
+      add("uncertainty-level", at,
+          sprintf("an uncertainty asset of type %s should state its level", utype),
+          if (utype == "quantile") "sdm:uncertainty_level: the probability of the quantile, e.g. 0.05" else "sdm:uncertainty_level: the level of the interval, e.g. 0.95")
+    }
+    if (!is.null(a[["sdm:uncertainty_level"]]) && !leveled) {
+      add("uncertainty-level-not-applicable", paste0(at, "/sdm:uncertainty_level"),
+          if (is.null(utype)) "sdm:uncertainty_level is given without sdm:uncertainty_type" else sprintf("sdm:uncertainty_level does not apply to the uncertainty type %s", utype),
+          sprintf("it states the level of %s; leave it out for se, sd, cv and range", paste(UNCERTAINTY_LEVELED, collapse = ", ")))
+    }
+    if (since_1_1 && any(c("data", "uncertainty") %in% r) && is_table_asset(a)) {
+      columns <- vapply(a[["table:columns"]] %||% list(), function(col) if (is.list(col)) col$name %||% "" else "", character(1))
+      if (is.null(a[["sdm:value_column"]])) {
+        add("value-column", at, "a table asset should name the column that holds its value",
+            if (length(columns)) paste("sdm:value_column: one of", paste(columns, collapse = ", ")) else "sdm:value_column")
+      } else if (length(columns) && !a[["sdm:value_column"]] %in% columns) {
+        add("value-column-unknown", paste0(at, "/sdm:value_column"),
+            sprintf("sdm:value_column names '%s', which is not in table:columns", a[["sdm:value_column"]]),
+            paste("one of", paste(columns, collapse = ", ")))
+      }
     }
     if ("diagnostic" %in% r && is.null(a[["sdm:diagnostic"]])) {
       add("diagnostic-kind", at, "an asset with role diagnostic should say what it shows",
@@ -933,6 +954,16 @@ download_tmp <- function(url, timeout = 600) {
     httr2::req_perform()
   writeBin(httr2::resp_body_raw(resp), path)
   path
+}
+
+# uncertainty types that have a level: the bounds of an interval and a quantile
+UNCERTAINTY_LEVELED <- c("ci_lower", "ci_upper", "quantile")
+
+# whether an asset is a table: a parquet file, or one described by the table extension or
+# keyed by sdm:spatial_key
+is_table_asset <- function(a) {
+  isTRUE(grepl("parquet", a$type %||% "", ignore.case = TRUE)) || !is.null(a[["table:columns"]]) ||
+    !is.null(a[["table:primary_geometry"]]) || !is.null(a[["sdm:spatial_key"]])
 }
 
 # conformant: rashid ----

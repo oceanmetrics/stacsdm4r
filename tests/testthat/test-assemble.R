@@ -132,6 +132,26 @@ test_that("an asset is checked against the version asked for", {
   expect_error(sdm_asset("https://example.org/se.tif", version = "1.2.0"), "released version")
 })
 
+test_that("an asset takes value_column and uncertainty_level as arguments, checked by the schema", {
+  a <- sdm_asset("https://example.org/sdm/cells.parquet", value_column = "density")
+  expect_equal(a[["sdm:value_column"]], "density")
+  u <- sdm_asset("https://example.org/sdm/cells.parquet", roles = "uncertainty", value_column = "lo",
+                 uncertainty_type = "ci_lower", uncertainty_level = 0.95, of = "data")
+  expect_equal(u[c("sdm:value_column", "sdm:uncertainty_level", "sdm:uncertainty_type", "sdm:of")],
+               list(`sdm:value_column` = "lo", `sdm:uncertainty_level` = 0.95, `sdm:uncertainty_type` = "ci_lower", `sdm:of` = "data"))
+  expect_true(sdm_validate(fx_item(assets = list(data = a, data_lo = u)))$ok)
+  # a proportion strictly between 0 and 1, and a non-empty column name
+  for (level in list(0, 1, 95, "0.95")) {
+    expect_error(sdm_asset("https://example.org/lo.tif", uncertainty_type = "ci_lower", uncertainty_level = level),
+                 "sdm:uncertainty_level", class = "sdm_invalid")
+  }
+  expect_error(sdm_asset("https://example.org/sdm/cells.parquet", value_column = ""), "sdm:value_column", class = "sdm_invalid")
+  expect_error(sdm_asset("https://example.org/sdm/cells.parquet", value_column = 2), "sdm:value_column", class = "sdm_invalid")
+  # both fields came with 1.1.0
+  expect_error(sdm_asset("https://example.org/sdm/cells.parquet", value_column = "density", version = "1.0.0"), class = "sdm_invalid")
+  expect_error(sdm_asset("https://example.org/lo.tif", uncertainty_level = 0.95, version = "1.0.0"), class = "sdm_invalid")
+})
+
 # pieces ----
 test_that("an asset gets its sdm fields prefixed, and size and checksum from a local file", {
   a <- sdm_asset("https://example.org/se.tif", roles = "uncertainty", title = "SE", uncertainty_type = "se", of = "data", month = 2)
@@ -142,7 +162,7 @@ test_that("an asset gets its sdm fields prefixed, and size and checksum from a l
   expect_equal(a$type, "image/tiff; application=geotiff; profile=cloud-optimized")
   expect_null(a[["file:size"]])
   expect_error(sdm_asset("https://example.org/se.tif", uncertainty_type = "variance"), "uncertainty_type")
-  expect_error(sdm_asset("https://example.org/a.tif", value_column = "v"), "namespace is closed")
+  expect_error(sdm_asset("https://example.org/a.tif", value_col = "v"), "namespace is closed")
   f <- tempfile(fileext = ".csv")
   writeBin(charToRaw("abc"), f)
   b <- sdm_asset(f, roles = "report", report_standard = "odmap", "table:row_count" = 1)

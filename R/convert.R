@@ -187,6 +187,72 @@ embed_statistics <- function(stage, dst, options) {
   invisible(dst)
 }
 
+# value columns of a table ----
+
+# the assets of one table file: one per value column, all with the href of the file. `base` is
+# the asset of the file as a whole (role data, with table:columns). a value column that
+# `uncertainty` names is an uncertainty asset (sdm:uncertainty_type, sdm:of, and where it
+# applies sdm:uncertainty_level) that qualifies a data column; the others are data assets.
+# returns the assets named by key: `asset_key` for the one data column, `<asset_key>_<column>`
+# when there are several, and `<key of its data asset>_<column>` for an uncertainty column.
+table_assets <- function(base, columns, value_column = NULL, uncertainty = NULL, asset_key = "data") {
+  stopifnot(is_string(asset_key))
+  if (is.null(value_column) && is.null(uncertainty)) return(stats::setNames(list(base), asset_key))
+  unc <- as_uncertainty(uncertainty)
+  value_column <- unique(c(as.character(value_column), names(unc)))
+  missing <- setdiff(value_column, columns)
+  if (length(missing)) {
+    stop("`value_column` names no column of the table: ", paste(missing, collapse = ", "),
+         " (columns: ", paste(columns, collapse = ", "), ")", call. = FALSE)
+  }
+  data_cols <- setdiff(value_column, names(unc))
+  if (!length(data_cols)) {
+    stop("every value column is an uncertainty: name in `value_column` the column of the value they qualify.", call. = FALSE)
+  }
+  local   <- attr(base, "sdm_path")
+  keys    <- stats::setNames(if (length(data_cols) == 1) asset_key else paste0(asset_key, "_", data_cols), data_cols)
+  with_fields <- function(asset, fields) {
+    asset[names(fields)] <- fields
+    check_fields(asset[startsWith(names(asset), "sdm:")], "asset", what = "asset fields")
+    attr(asset, "sdm_path") <- local
+    asset
+  }
+  out <- lapply(stats::setNames(data_cols, keys), function(col) with_fields(base, list(`sdm:value_column` = col)))
+  for (col in names(unc)) {
+    u  <- unc[[col]]
+    of <- u$of %||% data_cols[1]
+    if (!of %in% data_cols) {
+      stop("uncertainty column `", col, "`: `of` must be a value column that is not itself an uncertainty (",
+           paste(data_cols, collapse = ", "), "), not ", of, call. = FALSE)
+    }
+    asset <- base[setdiff(names(base), c("table:columns", "description"))]
+    asset$roles <- list("uncertainty")
+    asset$title <- u$title %||% sprintf("%s of the column %s (column %s of the same file)", u$type, of, col)
+    out[[paste0(keys[[of]], "_", col)]] <- with_fields(asset, compact(list(
+      `sdm:uncertainty_type`  = u$type,
+      `sdm:uncertainty_level` = u$level,
+      `sdm:of`                = keys[[of]],
+      `sdm:value_column`      = col)))
+  }
+  out
+}
+
+# the `uncertainty` argument as a list by column of list(type, level, of, title): each entry is
+# the type alone ("se") or a list with `type` and, optionally, `level`, `of` and `title`
+as_uncertainty <- function(uncertainty) {
+  if (is.null(uncertainty)) return(list())
+  if (is.null(names(uncertainty)) || any(!nzchar(names(uncertainty))) || anyDuplicated(names(uncertainty))) {
+    stop("`uncertainty` must be named by column, each column once.", call. = FALSE)
+  }
+  lapply(as.list(uncertainty), function(u) {
+    if (is_string(u)) u <- list(type = u)
+    if (!is.list(u) || !is_string(u$type) || length(setdiff(names(u), c("type", "level", "of", "title")))) {
+      stop("each entry of `uncertainty` is a type such as \"se\", or a list with `type` and optionally `level`, `of`, `title`.", call. = FALSE)
+    }
+    u
+  })
+}
+
 # polygons ----
 
 # arrow type names as the table extension writes them
@@ -224,10 +290,22 @@ table_columns <- function(path, descriptions = NULL) {
 #' @param pmtiles whether to write the PMTiles archive: `TRUE` stops with instructions when no
 #'   tiler is available, `FALSE` writes GeoParquet only
 #' @param min_zoom,max_zoom zoom range of the tiles; `max_zoom = NULL` lets the tiler choose
+#' @param value_column name of the column that holds the value (`sdm:value_column`), or several:
+#'   the file is then listed once per value column, as assets that share its `href`
+#' @param uncertainty which value columns are an uncertainty of another, named by column: the
+#'   `sdm:uncertainty_type` alone (`c(se = "se")`), or a list with `type` and optionally `level`
+#'   (`sdm:uncertainty_level`), `of` (the value column it qualifies; default the first that is
+#'   not an uncertainty) and `title`, e.g.
+#'   `list(lo = list(type = "ci_lower", level = 0.95), hi = list(type = "ci_upper", level = 0.95))`
+#' @param asset_key key of the data asset in `assets`
 #' @return list with `parquet` and `pmtiles` (each a list with `path` and `bytes`; `pmtiles` is
 #'   `NULL` when not written), `bbox`, `layer`, `tiler`, and ready-made STAC pieces: `asset` (the
 #'   `data` asset with `table:columns`, `table:primary_geometry`, `table:row_count`, `proj:code`,
-#'   size and checksum) and `link` (the web-map-links `pmtiles` link)
+#'   size, checksum and, when given, `sdm:value_column`), `assets` (every asset of the file,
+#'   named by key: `asset` under `asset_key`, or one per value column as `<asset_key>_<column>`
+#'   when several hold a value, and each uncertainty column as `<key of its data asset>_<column>`
+#'   with `sdm:uncertainty_type`, `sdm:of` and `sdm:uncertainty_level`; pass it as the `assets`
+#'   of [sdm_item()]) and `link` (the web-map-links `pmtiles` link)
 #' @examplesIf requireNamespace("sf", quietly = TRUE) && requireNamespace("arrow", quietly = TRUE)
 #' square <- sf::st_polygon(list(rbind(c(-71, 40), c(-65, 40), c(-65, 45), c(-71, 45), c(-71, 40))))
 #' x <- sf::st_sf(season = "summer", geometry = sf::st_sfc(square, crs = 4326))
@@ -236,7 +314,7 @@ table_columns <- function(path, descriptions = NULL) {
 #' @export
 #' @concept convert
 sdm_polygons <- function(x, dir, name = "polygons", layer = name, pmtiles = TRUE, min_zoom = 0,
-                         max_zoom = NULL) {
+                         max_zoom = NULL, value_column = NULL, uncertainty = NULL, asset_key = "data") {
   need_pkg(c("sf", "arrow"), "to write GeoParquet")
   stopifnot(is_string(dir), is_string(name), is_string(layer), is.logical(pmtiles), length(pmtiles) == 1)
   if (is_string(x)) x <- sf::st_read(x, quiet = TRUE)
@@ -251,6 +329,8 @@ sdm_polygons <- function(x, dir, name = "polygons", layer = name, pmtiles = TRUE
   bb   <- as.numeric(sf::st_bbox(x))
   df   <- as.data.frame(sf::st_drop_geometry(x), stringsAsFactors = FALSE)
   if ("bbox" %in% names(df)) stop("`x` has a column named bbox, which GeoParquet reserves for the bounds of each row.", call. = FALSE)
+  # checked before anything is written
+  table_assets(list(), names(df), value_column, uncertainty, asset_key)
   each <- do.call(rbind, lapply(sf::st_geometry(x), function(g) as.numeric(sf::st_bbox(g))))
   bbox_type <- arrow::struct(xmin = arrow::float64(), ymin = arrow::float64(), xmax = arrow::float64(), ymax = arrow::float64())
   cols <- c(
@@ -282,13 +362,15 @@ sdm_polygons <- function(x, dir, name = "polygons", layer = name, pmtiles = TRUE
     `table:row_count`        = nrow(x),
     `table:columns`          = table_columns(path_pq)))
   attr(asset, "sdm_path") <- path
+  assets <- table_assets(asset, names(df), value_column, uncertainty, asset_key)
   list(
     parquet = list(path = path_pq, bytes = file.size(path_pq)),
     pmtiles = if (!is.null(path_pm)) list(path = path_pm, bytes = file.size(path_pm)),
     bbox    = bb,
     layer   = layer,
     tiler   = tiler,
-    asset   = asset,
+    asset   = assets[[1]],
+    assets  = assets,
     link    = if (!is.null(path_pm)) sdm_link("pmtiles", path_pm, MEDIA_TYPES[["pmtiles"]], "Polygons as vector tiles, for display",
                                               `pmtiles:layers` = list(layer)))
 }
@@ -348,8 +430,10 @@ write_pmtiles <- function(x, path, layer, tiler, min_zoom = 0, max_zoom = NULL) 
 #' The table has no geometry column; `sdm:spatial_key` names the identifier column and says
 #' where the geometry comes from.
 #'
-#' The extension has no field that names the column holding the value, so describe the columns
-#' with `descriptions`, which are written to `table:columns`.
+#' Name the column that holds the value with `value_column` (`sdm:value_column`), and describe
+#' the columns with `descriptions`, which are written to `table:columns`. A table that holds a
+#' value and its uncertainty as columns is one file listed as several assets: give every value
+#' column, and say in `uncertainty` which of them qualify another.
 #'
 #' @param df data frame with the identifier column and one or more value columns; an `sf`
 #'   object is refused, because a keyed table has no geometry
@@ -360,18 +444,27 @@ write_pmtiles <- function(x, path, layer, tiler, min_zoom = 0, max_zoom = NULL) 
 #' @param href where the geometries live, when they cannot be computed from the identifier
 #' @param path Parquet file to write
 #' @param descriptions named character vector or list: a description for each column
-#' @return list with `path`, `bytes`, `spatial_key` (the `sdm:spatial_key` object) and `asset`
-#'   (the `data` asset with `sdm:spatial_key`, `table:columns`, `table:row_count`, size and
-#'   checksum)
+#' @inheritParams sdm_polygons
+#' @return list with `path`, `bytes`, `spatial_key` (the `sdm:spatial_key` object), `asset`
+#'   (the `data` asset with `sdm:spatial_key`, `table:columns`, `table:row_count`, size,
+#'   checksum and, when given, `sdm:value_column`) and `assets` (every asset of the file, named
+#'   by key, as [sdm_polygons()] returns them; pass it as the `assets` of [sdm_item()])
 #' @examplesIf requireNamespace("arrow", quietly = TRUE)
-#' df  <- data.frame(h3 = c("85283473fffffff", "85283477fffffff"), value = c(0.12, 0.31))
+#' df  <- data.frame(h3 = c("85283473fffffff", "85283477fffffff"), value = c(0.12, 0.31),
+#'   lo = c(0.08, 0.22), hi = c(0.17, 0.41))
 #' out <- sdm_keyed_table(df, key = "h3", scheme = "h3", resolution = 5,
-#'   descriptions = c(h3 = "H3 cell index", value = "mean density (animals_km2)"))
+#'   descriptions = c(h3 = "H3 cell index", value = "mean density (animals_km2)"),
+#'   value_column = "value",
+#'   uncertainty  = list(lo = list(type = "ci_lower", level = 0.95),
+#'                       hi = list(type = "ci_upper", level = 0.95)))
 #' str(out$spatial_key)
+#' names(out$assets)
+#' out$assets$data_lo[c("roles", "sdm:value_column", "sdm:uncertainty_level", "sdm:of")]
 #' @export
 #' @concept convert
 sdm_keyed_table <- function(df, key, scheme, resolution = NULL, href = NULL,
-                            path = tempfile(fileext = ".parquet"), descriptions = NULL) {
+                            path = tempfile(fileext = ".parquet"), descriptions = NULL,
+                            value_column = NULL, uncertainty = NULL, asset_key = "data") {
   need_pkg("arrow", "to write Parquet")
   stopifnot(is.data.frame(df), is_string(key), is_string(scheme), is_string(path))
   if (inherits(df, "sf") || any(vapply(df, inherits, logical(1), "sfc"))) {
@@ -381,6 +474,8 @@ sdm_keyed_table <- function(df, key, scheme, resolution = NULL, href = NULL,
   if (anyNA(df[[key]])) stop("the key column `", key, "` has missing values.", call. = FALSE)
   if (anyDuplicated(names(df))) stop("`df` has duplicated column names.", call. = FALSE)
   spatial_key <- sdm_spatial_key(key, scheme, resolution, href)
+  # checked before anything is written; the key column holds no value
+  table_assets(list(), setdiff(names(df), key), value_column, uncertainty, asset_key)
   if (scheme %in% c("h3", "s2") && is.null(resolution)) {
     cli::cli_warn("Scheme {.val {scheme}} is a discrete global grid: give its {.arg resolution}.")
   }
@@ -393,5 +488,6 @@ sdm_keyed_table <- function(df, key, scheme, resolution = NULL, href = NULL,
   local <- attr(asset, "sdm_path")
   asset <- c(asset, list(`table:row_count` = nrow(df), `table:columns` = table_columns(path, descriptions)))
   attr(asset, "sdm_path") <- local
-  list(path = path, bytes = file.size(path), spatial_key = spatial_key, asset = asset)
+  assets <- table_assets(asset, setdiff(names(df), key), value_column, uncertainty, asset_key)
+  list(path = path, bytes = file.size(path), spatial_key = spatial_key, asset = assets[[1]], assets = assets)
 }
