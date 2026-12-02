@@ -199,26 +199,44 @@ length_errors <- function(bundle) {
 #' is treated as a diagnostics bundle, which is also checked for the rule JSON Schema cannot
 #' express (the arrays of one curve have equal length).
 #'
+#' Three verdicts. Besides valid and invalid there is *not applicable*: a Catalog, and an Item or
+#' a Collection that neither names the extension in `stac_extensions` nor carries a field with
+#' the `sdm:` prefix anywhere, is not a document of the extension. It is returned with
+#' `applicable = FALSE`, `ok = NA`, level `"not_applicable"` and no errors, so that a catalog
+#' that mixes SDM documents with others can be validated as a whole. Test `applicable` (or
+#' `isTRUE(ok)` / `isFALSE(ok)`) before using `ok` in an `if`. Fields with the `sdm:` prefix
+#' *without* an identifier are a different case: that document is invalid at `/stac_extensions`.
+#' With an explicit `schema` every document is judged by that schema.
+#'
+#' A JSON string or a file is validated as the text it is: it is parsed for the checks, never
+#' written again from R, so what is judged is what is published. A list from R is judged in the
+#' form [sdm_to_json()] writes, which makes arrays of the keys STAC defines as arrays.
+#'
 #' Two levels:
 #'
 #' - `"valid"`: the document passes the schema (and the reader checks).
 #' - `"conformant"`: it is valid, and every asset is where the document says: a local file
 #'   exists, a remote one answers an HTTP range request; a Cloud-Optimized GeoTIFF, a Parquet
 #'   file or a PMTiles archive has the layout its media type promises; `file:checksum` and
-#'   `file:size` match the bytes. A directory holding a static catalog is checked file by file,
-#'   and by Portolan's `rashid` validator as well when that program is on the `PATH`: its
-#'   findings on STAC structure, checksum, size, format, COG validity and range requests count
-#'   as errors, its other findings on the data and the host as advice, and the rules of
-#'   Portolan's own metadata profile are left out. The rule id (`PTL-...`), JSON pointer and fix
-#'   hint of each finding are kept.
+#'   `file:size` match the bytes. A directory holding a static catalog is checked file by file.
+#'
+#' When Portolan's `rashid` validator is on the `PATH`, a directory at level `"conformant"` is
+#' also checked by it (`rashid check --json`; version 0.5.1 or later, an older one is reported
+#' and not used). `rashid`'s own severity decides: a finding it calls an error is an error here,
+#' a warning or an info is advice, and the rule id (`PTL-...`), JSON pointer and fix hint are
+#' kept. Its structural, extension and data passes run, and with `base_url` its live pass
+#' against that server (range requests, CORS, link targets). Findings of its metadata pass,
+#' which enforces Portolan's own profile (`AGENTS.md`, titles, thumbnails, providers), are left
+#' out: only the rule families GEN, STR, EXT, DAT, ZAR and LIV are kept.
 #'
 #' Advice never changes the verdict. It lists recommended things that are missing: diagnostics
 #' (response curves, variable importance, an evaluation curve), the partition of each metric,
 #' checksums, a reporting-standard record (ODMAP or RMMS) and how much of an ODMAP protocol the
 #' document could fill.
 #'
-#' @param x a document as a list (e.g. from [sdm_item()] or [sdm_read()]), a JSON string, a path
-#'   or a URL; or a directory holding a static catalog, of which every STAC document is validated
+#' @param x a document as a list (e.g. from [sdm_item()] or [sdm_read()]), a JSON string (text
+#'   that starts with an opening brace or bracket, also of class `json`), a path or a URL; or a
+#'   directory holding a static catalog, of which every STAC document is validated
 #' @param level `"valid"` (default) or `"conformant"`
 #' @param schema `"auto"` (default) or a key of the bundled schemas, to judge the document by
 #'   that schema whatever it names: `"sdm-1.1.0"`, `"sdm-1.0.0"`, `"diagnostics-1.1.0"`
@@ -229,11 +247,12 @@ length_errors <- function(bundle) {
 #'   every asset (remote ones up to `max_bytes`)
 #' @param max_bytes largest remote asset to download for its checksum
 #' @param rashid for a directory at `level = "conformant"`: `"auto"` (default) also runs `rashid`
-#'   when it is on the `PATH`, `"never"` skips it
-#' @return a list of class `sdm_validation` with `ok` (the verdict at the level asked for),
-#'   `level` (the level reached: `"invalid"`, `"valid"` or `"conformant"`), `kind`, `schema`,
-#'   `errors` and `advice` (data frames with `pointer`, `message`, `rule`, `hint`; for a directory
-#'   also `file`)
+#'   (0.5.1 or later) when it is on the `PATH`, `"never"` skips it
+#' @return a list of class `sdm_validation` with `ok` (the verdict at the level asked for:
+#'   `TRUE`, `FALSE`, or `NA` when the extension does not apply), `applicable` (`FALSE` for the
+#'   third verdict, else `TRUE`), `level` (the level reached: `"invalid"`, `"valid"`,
+#'   `"conformant"` or `"not_applicable"`), `kind`, `schema`, `errors` and `advice` (data frames
+#'   with `pointer`, `message`, `rule`, `hint`; for a directory also `file`)
 #' @examples
 #' res <- sdm_validate(sdm_example("item-gam-diagnostics.json"))
 #' res$ok
@@ -252,7 +271,7 @@ sdm_validate <- function(x, level = c("valid", "conformant"), schema = "auto", a
   stopifnot(is_string(schema), is.logical(advice), length(advice) == 1,
             is.null(base_url) || is_url(base_url))
 
-  if (is_string(x) && !is_url(x) && dir.exists(x)) {
+  if (is_string(x) && !is_json_text(x) && !is_url(x) && dir.exists(x)) {
     return(validate_dir(x, level, advice, base_url, checksum, max_bytes, rashid))
   }
   r    <- read_json(x)
@@ -270,10 +289,25 @@ sdm_validate <- function(x, level = c("valid", "conformant"), schema = "auto", a
   errors <- no_findings()
   tips   <- no_findings()
   key    <- NA_character_
-  if (kind == "catalog" && schema == "auto") {
-    # a catalog carries no sdm fields: nothing to check
-    tips <- finding("", "a Catalog carries no sdm: fields; its Collections and Items are what is validated",
-                    "catalog-no-fields")
+  # the third verdict: the extension has nothing to say about a Catalog, nor about an Item or a
+  # Collection that neither names it in stac_extensions nor carries an sdm: field. such a
+  # document is not judged. (sdm: fields without the identifier are judged, and are invalid.)
+  applicable <- schema != "auto" || !(kind == "catalog" || (kind %in% c("item", "collection") && !uses_sdm(doc)))
+  if (!applicable) {
+    tip <- if (kind == "catalog") {
+      finding("", "a Catalog carries no sdm: fields; its Collections and Items are what is validated", "catalog-no-fields")
+    } else {
+      finding("", "the document does not declare the SDM extension and carries no sdm: field; nothing was checked", "not-applicable")
+    }
+    return(structure(
+      list(ok = NA, applicable = FALSE, level = "not_applicable", kind = kind, schema = NA_character_,
+           errors = errors, advice = if (advice) tip else tips),
+      class = "sdm_validation"))
+  }
+  if (kind == "catalog") {
+    # a catalog judged by a schema that was asked for by name
+    errors <- schema_errors(json, schema, doc)
+    key    <- schema
   } else {
     key <- if (schema != "auto") schema else if (kind == "diagnostics") "diagnostics-1.1.0" else choose_schema(doc)
     # no identifier of a released version: invalid at /stac_extensions, and no other schema is tried
@@ -297,9 +331,30 @@ sdm_validate <- function(x, level = c("valid", "conformant"), schema = "auto", a
   if (advice && kind != "catalog") tips <- rbind(tips, sdm_advice(doc, kind, key, r$source))
 
   structure(
-    list(ok = nrow(errors) == 0, level = reached, kind = kind, schema = key,
+    list(ok = nrow(errors) == 0, applicable = TRUE, level = reached, kind = kind, schema = key,
          errors = errors, advice = if (advice) tips else no_findings()),
     class = "sdm_validation")
+}
+
+# whether a document uses the extension: it names an identifier of it in stac_extensions
+# (of any version, known or not), or carries a key with the sdm: prefix anywhere
+uses_sdm <- function(doc) {
+  if (any(grepl("stac-sdm", as.character(unlist(doc$stac_extensions)), fixed = TRUE))) return(TRUE)
+  has_key <- function(x) {
+    if (!is.list(x)) return(FALSE)
+    if (any(startsWith(names(x) %||% character(), "sdm:"))) return(TRUE)
+    for (e in x) if (has_key(e)) return(TRUE)
+    FALSE
+  }
+  has_key(doc)
+}
+
+# the level a set of documents reached together; those the extension does not apply to do not
+# hold it back
+reached_level <- function(res) {
+  levels <- vapply(res, `[[`, character(1), "level")
+  levels <- levels[vapply(res, function(v) !isFALSE(v$applicable), logical(1))]
+  if (!length(levels)) "not_applicable" else if (any(levels == "invalid")) "invalid" else if (all(levels == "conformant")) "conformant" else "valid"
 }
 
 # every feature of a stac api item collection
@@ -315,10 +370,10 @@ validate_features <- function(doc, level, schema, advice, base_url, checksum, ma
   })
   errors  <- do.call(rbind, c(list(no_findings()), lapply(res, `[[`, "errors")))
   tips    <- do.call(rbind, c(list(no_findings()), lapply(res, `[[`, "advice")))
-  levels  <- vapply(res, `[[`, character(1), "level")
-  reached <- if (any(levels == "invalid")) "invalid" else if (length(levels) && all(levels == "conformant")) "conformant" else "valid"
+  reached <- reached_level(res)
   structure(
-    list(ok = nrow(errors) == 0, level = reached, kind = "item_collection",
+    list(ok = if (reached == "not_applicable") NA else nrow(errors) == 0, applicable = reached != "not_applicable",
+         level = reached, kind = "item_collection",
          schema = unique(vapply(res, function(v) v$schema %||% NA_character_, character(1))),
          errors = errors, advice = tips),
     class = "sdm_validation")
@@ -344,11 +399,8 @@ validate_dir <- function(dir, level, advice, base_url, checksum, max_bytes, rash
   }
   errors <- bind("errors")
   tips   <- bind("advice")
-  levels <- vapply(res, `[[`, character(1), "level")
-  # catalogs carry no sdm fields and no assets: they do not hold the level back
-  kinds  <- vapply(res, `[[`, character(1), "kind")
-  levels <- levels[kinds != "catalog"]
-  reached <- if (any(levels == "invalid")) "invalid" else if (length(levels) && all(levels == "conformant")) "conformant" else "valid"
+  # catalogs, and documents that do not use the extension, do not hold the level back
+  reached <- reached_level(res)
 
   if (level == "conformant" && rashid == "auto" && nzchar(Sys.which("rashid"))) {
     r      <- rashid_findings(dir, live_base_url = base_url)
@@ -357,7 +409,8 @@ validate_dir <- function(dir, level, advice, base_url, checksum, max_bytes, rash
     if (nrow(r$errors) && reached == "conformant") reached <- "valid"
   }
   structure(
-    list(ok = nrow(errors) == 0, level = reached, kind = "directory",
+    list(ok = if (reached == "not_applicable" && !nrow(errors)) NA else nrow(errors) == 0,
+         applicable = reached != "not_applicable", level = reached, kind = "directory",
          schema = unique(stats::na.omit(vapply(res, function(v) v$schema %||% NA_character_, character(1)))),
          files = substring(files, nchar(dir) + 2), errors = errors, advice = tips),
     class = "sdm_validation")
@@ -379,7 +432,9 @@ print.sdm_validation <- function(x, ...) {
   what <- switch(x$kind, item = "Item", collection = "Collection", catalog = "Catalog",
                  diagnostics = "diagnostics bundle", directory = "catalog directory",
                  item_collection = "ItemCollection", x$kind)
-  if (x$ok) {
+  if (is.na(x$ok)) {
+    cli::cli_alert_info("{what}: not applicable (it does not use the SDM extension); nothing was checked")
+  } else if (x$ok) {
     cli::cli_alert_success("{what}: {x$level}{if (!all(is.na(x$schema))) paste0(' (', paste(x$schema, collapse = ', '), ')') else ''}")
   } else {
     cli::cli_alert_danger("{what}: {nrow(x$errors)} error{?s}; level reached: {x$level}")
@@ -882,67 +937,105 @@ download_tmp <- function(url, timeout = 600) {
 
 # conformant: rashid ----
 
-# rashid rules that are part of the level `conformant` as this package defines it: the document
-# is structurally valid stac, the bytes match checksum, size and declared format, a geotiff is a
-# valid cog with overviews, the file agrees with its metadata, and the host answers range
-# requests. every other kept finding (embedded band statistics, row-group statistics, tile
-# size, geoparquet version, cors, ...) is passed on as advice.
-RASHID_ERRORS <- c("PTL-STR-001", "PTL-DAT-001", "PTL-DAT-002", "PTL-DAT-003", "PTL-DAT-004",
-                   "PTL-DAT-005", "PTL-DAT-011", "PTL-LIV-001", "PTL-LIV-002")
+# oldest release of portolan's rashid whose command line and json report (report_version 1) this
+# package reads; the mapping below was written against 0.5.1
+RASHID_MIN_VERSION <- "0.5.1"
 
-# run portolan's rashid on a catalog directory and map its findings to the package's shape; rule
-# id, json pointer and fix hint are kept. rules of portolan's own metadata profile are dropped:
-# a stac-sdm catalog is not a portolan catalog.
-rashid_findings <- function(dir, live_base_url = NULL, exe = Sys.which("rashid")) {
-  args <- c("check", "--json", "--all", "--no-schema")
-  if (!is.null(live_base_url)) args <- c(args, "--live", "--live-base-url", live_base_url)
-  out <- suppressWarnings(tryCatch(
-    system2(exe, c(args, shQuote(dir)), stdout = TRUE, stderr = FALSE),
-    error = function(e) NULL))
+# rule families of rashid that say whether the catalog can be read and the files are what it
+# claims: the tree is readable (GEN), every object is valid stac (STR) and satisfies the
+# extensions it declares (EXT), asset bytes match the metadata and are cloud-optimized (DAT,
+# ZAR), and the host serves them (LIV). every other family belongs to the metadata pass, which
+# enforces portolan's own profile (AGENTS.md, titles, thumbnails, providers, its schema
+# identifier, ...): a stac-sdm catalog is not a portolan catalog, and rashid has no option to
+# switch that pass off, so its findings are dropped here.
+RASHID_FAMILIES <- c("GEN", "STR", "EXT", "DAT", "ZAR", "LIV")
+
+# version of a rashid executable, from the first line of `rashid --version`
+# ("rashid, version 0.5.1"); NA when it cannot be read
+rashid_version <- function(exe = Sys.which("rashid")) {
+  out <- suppressWarnings(tryCatch(system2(exe, "--version", stdout = TRUE, stderr = FALSE), error = function(e) character()))
+  ver <- regmatches(out[1] %||% "", regexpr("[0-9]+(\\.[0-9]+)+", out[1] %||% ""))
+  if (length(ver)) numeric_version(ver) else numeric_version(NA_character_, strict = FALSE)
+}
+
+# a note about rashid itself, as advice in the shape of a directory validation
+rashid_note <- function(rule, message, hint = NA_character_) {
   empty      <- no_findings()
   empty$file <- character()
+  tip        <- finding("", message, rule, hint)
+  tip$file   <- ""
+  list(errors = empty, advice = tip)
+}
+
+# run rashid on a catalog directory and map its findings to the package's shape. the passes
+# that run: metadata (always; dropped afterwards), structural, extensions and data, and with
+# `live_base_url` the live pass against the server the directory is published on. the profile
+# schema pass is off. exit status: 0 no error, 1 findings with errors, 2 the command failed.
+rashid_findings <- function(dir, live_base_url = NULL, exe = Sys.which("rashid")) {
+  ver <- rashid_version(exe)
+  if (is.na(ver) || ver < RASHID_MIN_VERSION) {
+    found <- if (is.na(ver)) "of an unknown version" else as.character(ver)
+    cli::cli_warn(c(
+      "rashid {found} is on the PATH; {.pkg stacsdm4r} reads the report of rashid {RASHID_MIN_VERSION} or later.",
+      "i" = "Only the package's own checks ran. Upgrade it, for example {.code uv tool upgrade rashid} or {.code pip install --upgrade rashid}, or pass {.code rashid = \"never\"}."),
+      class = "sdm_rashid_version")
+    return(rashid_note("rashid-version",
+                       sprintf("rashid %s was not used: version %s or later is needed; only the package's own checks ran", found, RASHID_MIN_VERSION),
+                       "upgrade rashid, or pass rashid = \"never\""))
+  }
+  args <- c("check", "--json", "--all", "--no-schema",
+            if (is.null(live_base_url)) "--no-live" else c("--live", "--live-base-url", shQuote(live_base_url)),
+            shQuote(dir))
+  out    <- suppressWarnings(tryCatch(system2(exe, args, stdout = TRUE, stderr = FALSE), error = function(e) NULL))
+  status <- attr(out, "status") %||% 0L
   report <- tryCatch(jsonlite::fromJSON(paste(out, collapse = "\n"), simplifyVector = FALSE), error = function(e) NULL)
-  if (is.null(report)) {
-    tip      <- finding("", "rashid is on the PATH and its report could not be read; only the native checks ran", "rashid-unreadable")
-    tip$file <- ""
-    return(list(errors = empty, advice = tip))
+  if (is.null(out) || !status %in% c(0L, 1L) || !is.list(report) || is.null(report$findings)) {
+    return(rashid_note("rashid-unreadable",
+                       sprintf("rashid %s is on the PATH and its report could not be read (exit status %s); only the package's own checks ran", as.character(ver), status)))
+  }
+  if (!identical(sub("\\..*$", "", as.character(report$report_version %||% "1")), "1")) {
+    return(rashid_note("rashid-unreadable",
+                       sprintf("rashid %s writes report version %s, which this package does not read; only the package's own checks ran", as.character(ver), report$report_version)))
   }
   map_rashid(report)
 }
 
-# rashid report (parsed json) -> list(errors, advice)
+# rashid report (parsed json) -> list(errors, advice). each finding has rule_id, severity
+# (error, warning or info), message, path (the file, relative to the catalog), and where they
+# apply json_pointer, fix_hint, expected, actual, object_id. rashid's own severity decides:
+# error is an error here, warning and info are advice.
 map_rashid <- function(report) {
   empty      <- no_findings()
   empty$file <- character()
-  found <- report$findings %||% report$results %||% list()
-  rows  <- lapply(found, function(f) {
-    rule <- f$rule_id %||% f$rule %||% f$id %||% NA_character_
+  rows <- lapply(report$findings %||% list(), function(f) {
+    rule <- f$rule_id %||% NA_character_
     if (rashid_portolan_only(rule)) return(NULL)
     detail <- c(if (!is.null(f$expected)) paste("expected", rashid_text(f$expected)),
                 if (!is.null(f$actual)) paste("actual", rashid_text(f$actual)))
     row <- finding(
-      pointer = f$json_pointer %||% f$pointer %||% "",
-      message = paste0(f$message %||% f$title %||% rule, if (length(detail)) paste0(" (", paste(detail, collapse = "; "), ")") else ""),
+      pointer = f$json_pointer %||% "",
+      message = paste0(f$message %||% rule, if (length(detail)) paste0(" (", paste(detail, collapse = "; "), ")") else ""),
       rule    = rule,
-      hint    = f$fix_hint %||% f$hint %||% NA_character_)
-    row$file     <- f$path %||% f$file %||% f$href %||% ""
-    row$severity <- tolower(f$severity %||% f$level %||% "error")
+      hint    = f$fix_hint %||% NA_character_)
+    # rashid validates only the extensions its registry pins; this package checks the sdm one itself
+    if (identical(rule, "PTL-EXT-002") && grepl("stac-sdm", f$message %||% "", fixed = TRUE) && is.na(row$hint)) {
+      row$hint <- "sdm_validate() checks the SDM extension against its bundled schema"
+    }
+    row$file     <- if (identical(f$path, ".")) "" else f$path %||% ""
+    row$severity <- tolower(f$severity %||% "error")
     row
   })
   rows <- compact(rows)
   if (!length(rows)) return(list(errors = empty, advice = empty))
   all    <- do.call(rbind, rows)
-  is_err <- all$severity %in% c("error", "fatal", "critical") & all$rule %in% RASHID_ERRORS
+  is_err <- all$severity == "error"
   all$severity <- NULL
   list(errors = all[is_err, , drop = FALSE], advice = all[!is_err, , drop = FALSE])
 }
 
 rashid_text <- function(x) if (is.list(x)) as.character(jsonlite::toJSON(x, auto_unbox = TRUE)) else paste(x, collapse = ", ")
 
-# rashid's metadata pass enforces portolan's own profile (AGENTS.md, titles, thumbnails,
-# providers, its schema identifier, ...). kept are the rule families that say whether the files
-# are what the catalog claims: stac structure (STR), asset bytes against metadata and
-# cloud-optimized layout (DAT), and live hosting (LIV).
+# whether a rule belongs to rashid's metadata pass (portolan's own profile)
 rashid_portolan_only <- function(rule) {
-  is.na(rule) || !grepl("^PTL-(STR|DAT|LIV)-", rule)
+  is.na(rule) || !grepl(sprintf("^PTL-(%s)-", paste(RASHID_FAMILIES, collapse = "|")), rule)
 }

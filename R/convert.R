@@ -4,7 +4,8 @@
 #'
 #' Checks at run time what is available: the GDAL COG driver (through `terra`), `tippecanoe` or
 #' the `freestiler` package for PMTiles, `arrow` and `sf` for Parquet and GeoParquet, and
-#' Portolan's `rashid` validator.
+#' Portolan's `rashid` validator (version 0.5.1 or later; an older one is listed as not
+#' available, with its version).
 #'
 #' @return data frame with `tool`, `available`, `detail` (version or path) and `used_by`
 #' @examples
@@ -17,6 +18,10 @@ sdm_tools <- function() {
   exe   <- function(name) unname(Sys.which(name))
   gdal  <- if (has("terra")) terra::gdal() else NA_character_
   cog   <- has("terra") && "COG" %in% terra::gdal(drivers = TRUE)$name
+  # rashid counts as available from the version whose report the package reads
+  rashid_ver    <- if (nzchar(exe("rashid"))) rashid_version(exe("rashid")) else numeric_version(NA_character_, strict = FALSE)
+  rashid_ok     <- !is.na(rashid_ver) && rashid_ver >= RASHID_MIN_VERSION
+  rashid_detail <- if (!nzchar(exe("rashid"))) NA_character_ else if (is.na(rashid_ver)) "unknown version" else if (rashid_ok) as.character(rashid_ver) else sprintf("%s (needs %s or later)", as.character(rashid_ver), RASHID_MIN_VERSION)
   tools <- list(
     list("terra",       has("terra"),            ver("terra"),            "sdm_cog(), sdm_is_cog(), sdm_item_from_raster()"),
     list("gdal",        !is.na(gdal),            gdal,                    "sdm_cog()"),
@@ -25,14 +30,14 @@ sdm_tools <- function() {
     list("arrow",       has("arrow"),            ver("arrow"),            "sdm_polygons(), sdm_keyed_table(), sdm_item_index()"),
     list("tippecanoe",  nzchar(exe("tippecanoe")), exe("tippecanoe"),     "sdm_polygons() (PMTiles)"),
     list("freestiler",  has("freestiler"),       ver("freestiler"),       "sdm_polygons() (PMTiles, when tippecanoe is absent)"),
-    list("rashid",      nzchar(exe("rashid")),   exe("rashid"),           "sdm_validate(level = \"conformant\") on a directory"))
+    list("rashid",      rashid_ok,               rashid_detail,           "sdm_validate(level = \"conformant\") on a directory"))
   out <- data.frame(
     tool      = vapply(tools, `[[`, character(1), 1),
     available = vapply(tools, `[[`, logical(1), 2),
     detail    = vapply(tools, function(t) as.character(t[[3]]), character(1)),
     used_by   = vapply(tools, `[[`, character(1), 4),
     stringsAsFactors = FALSE)
-  out$detail[!out$available | !nzchar(out$detail)] <- NA_character_
+  out$detail[(!out$available & out$tool != "rashid") | !nzchar(out$detail)] <- NA_character_
   out
 }
 
@@ -89,6 +94,11 @@ sdm_is_cog <- function(path) {
 #' (`TILING_SCHEME=GoogleMapsCompatible`), which tile servers and web maps read without
 #' resampling. The result is verified with [sdm_is_cog()].
 #'
+#' When the `sf` package is installed, each band carries its statistics in the file (minimum,
+#' maximum, mean, standard deviation and the share of valid cells), which viewers use to stretch
+#' the values without reading the whole raster and which Portolan's `rashid` validator requires
+#' of a Cloud-Optimized GeoTIFF. Without `sf` the file has only the minimum and maximum.
+#'
 #' @param src a `SpatRaster`, a `Raster*` object or the path of a raster file; a raster without
 #'   a coordinate reference system is taken to be longitude and latitude (EPSG:4326), with a
 #'   warning
@@ -98,8 +108,8 @@ sdm_is_cog <- function(path) {
 #' @param datatype `terra` data type such as `"FLT4S"`; default that of `src`
 #' @param resampling resampling of the overviews and of the EPSG:3857 copy: `"AVERAGE"` suits
 #'   continuous surfaces, `"NEAREST"` categories and thresholded ranges
-#' @return list with `path`, `bytes`, `is_cog`, `driver` and, when written, `web_mercator` (a
-#'   list with the same elements)
+#' @return list with `path`, `bytes`, `is_cog`, `driver`, `statistics` (whether the full band
+#'   statistics were embedded) and, when written, `web_mercator` (a list with the same elements)
 #' @examplesIf requireNamespace("terra", quietly = TRUE)
 #' r <- terra::rast(nrows = 20, ncols = 30, xmin = -71, xmax = -65, ymin = 40, ymax = 45,
 #'   crs = "EPSG:4326", vals = runif(600))
@@ -123,13 +133,22 @@ sdm_cog <- function(src, dst, web_mercator = TRUE, overwrite = TRUE, datatype = 
     terra::crs(r) <- "EPSG:4326"
   }
   dir.create(dirname(dst), recursive = TRUE, showWarnings = FALSE)
+  embed <- has_pkg("sf")
   write_one <- function(path, extra = character()) {
-    args <- list(r, path, filetype = "COG", overwrite = overwrite,
-                 gdal = c("COMPRESS=DEFLATE", "BLOCKSIZE=256", "OVERVIEWS=IGNORE_EXISTING",
-                          paste0("OVERVIEW_RESAMPLING=", resampling), extra))
+    if (file.exists(path) && !overwrite) stop("file exists: ", path, "; use overwrite = TRUE", call. = FALSE)
+    options <- c("COMPRESS=DEFLATE", "BLOCKSIZE=256", "OVERVIEWS=IGNORE_EXISTING",
+                 paste0("OVERVIEW_RESAMPLING=", resampling), extra)
+    # with sf, written in two steps: terra writes the raster, and the copy that gdal makes of it
+    # carries the statistics of each band
+    stage <- if (embed) tempfile(fileext = ".tif") else path
+    args  <- list(r, stage, filetype = "COG", overwrite = TRUE, gdal = options)
     if (!is.null(datatype)) args$datatype <- datatype
     do.call(terra::writeRaster, args)
-    list(path = path, bytes = file.size(path), is_cog = sdm_is_cog(path), driver = "COG")
+    if (embed) {
+      on.exit(unlink(stage), add = TRUE)
+      embed_statistics(stage, path, options)
+    }
+    list(path = path, bytes = file.size(path), is_cog = sdm_is_cog(path), driver = "COG", statistics = embed)
   }
   out <- write_one(dst)
   if (web_mercator) {
@@ -137,6 +156,35 @@ sdm_cog <- function(src, dst, web_mercator = TRUE, overwrite = TRUE, datatype = 
     out$web_mercator <- write_one(path_3857, c("TILING_SCHEME=GoogleMapsCompatible", paste0("WARP_RESAMPLING=", resampling)))
   }
   out
+}
+
+# copy a geotiff to a cog whose bands carry their full statistics (minimum, maximum, mean,
+# standard deviation, valid percent) in the file. terra writes only the minimum and maximum, and
+# a cog cannot be edited after it is written, so the statistics go into a vrt of the staged file
+# and gdal's cog driver copies them.
+embed_statistics <- function(stage, dst, options) {
+  st  <- band_statistics(terra::rast(stage))
+  vrt <- tempfile(fileext = ".vrt")
+  on.exit(unlink(vrt))
+  sf::gdal_utils("translate", stage, vrt, options = c("-of", "VRT"))
+  xml <- paste(readLines(vrt, warn = FALSE, encoding = "UTF-8"), collapse = "\n")
+  xml <- gsub("\\s*<MDI key=\"STATISTICS_[A-Z_]+\">[^<]*</MDI>", "", xml)
+  for (k in seq_len(nrow(st))) {
+    if (!all(is.finite(unlist(st[k, ])))) next
+    mdi  <- sprintf(paste0(
+      "<MDI key=\"STATISTICS_MINIMUM\">%.15g</MDI><MDI key=\"STATISTICS_MAXIMUM\">%.15g</MDI>",
+      "<MDI key=\"STATISTICS_MEAN\">%.15g</MDI><MDI key=\"STATISTICS_STDDEV\">%.15g</MDI>",
+      "<MDI key=\"STATISTICS_VALID_PERCENT\">%.6g</MDI>"), st$min[k], st$max[k], st$mean[k], st$std[k], st$valid[k])
+    band <- sprintf("(<VRTRasterBand [^>]*band=\"%d\"[^>]*>)", k)
+    # into the band's own metadata block when it has one, else a new block
+    into <- paste0(band, "(\\s*<Metadata>)")
+    xml  <- if (grepl(into, xml)) sub(into, paste0("\\1\\2", mdi), xml) else sub(band, paste0("\\1<Metadata>", mdi, "</Metadata>"), xml)
+  }
+  writeLines(xml, vrt, useBytes = TRUE)
+  if (file.exists(dst)) unlink(dst)
+  sf::gdal_utils("translate", vrt, dst, options = c("-of", "COG", as.vector(rbind("-co", options))))
+  if (!file.exists(dst)) stop("gdal wrote no file at ", dst, call. = FALSE)
+  invisible(dst)
 }
 
 # polygons ----

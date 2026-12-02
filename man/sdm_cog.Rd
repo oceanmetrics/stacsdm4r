@@ -30,14 +30,20 @@ warning}
 continuous surfaces, \code{"NEAREST"} categories and thresholded ranges}
 }
 \value{
-list with \code{path}, \code{bytes}, \code{is_cog}, \code{driver} and, when written, \code{web_mercator} (a
-list with the same elements)
+list with \code{path}, \code{bytes}, \code{is_cog}, \code{driver}, \code{statistics} (whether the full band
+statistics were embedded) and, when written, \code{web_mercator} (a list with the same elements)
 }
 \description{
 Uses GDAL's COG driver through \code{terra} (DEFLATE compression, 256 pixel blocks, overviews
 rebuilt), and can write a second copy reprojected to EPSG:3857 on the web-map tile grid
 (\code{TILING_SCHEME=GoogleMapsCompatible}), which tile servers and web maps read without
 resampling. The result is verified with \code{\link[=sdm_is_cog]{sdm_is_cog()}}.
+}
+\details{
+When the \code{sf} package is installed, each band carries its statistics in the file (minimum,
+maximum, mean, standard deviation and the share of valid cells), which viewers use to stretch
+the values without reading the whole raster and which Portolan's \code{rashid} validator requires
+of a Cloud-Optimized GeoTIFF. Without \code{sf} the file has only the minimum and maximum.
 }
 \examples{
 \dontshow{if (requireNamespace("terra", quietly = TRUE)) withAutoprint(\{ # examplesIf}

@@ -9,7 +9,9 @@ sdm_taxon(
   common_name = NULL,
   authorities = NULL,
   group = NULL,
-  redlist_code = NULL
+  redlist_code = NULL,
+  version = "1.1.0",
+  check = TRUE
 )
 }
 \arguments{
@@ -23,6 +25,10 @@ a named vector or list}
 \item{group}{coarse group, e.g. \code{"fish"}, \code{"bird"}, \code{"mammal"}, \code{"reptile"}, \code{"invertebrate"}}
 
 \item{redlist_code}{IUCN Red List code; see \code{sdm_vocab("redlist_code")}}
+
+\item{version}{version of the extension to check against: \code{"1.1.0"} (default) or \code{"1.0.0"}}
+
+\item{check}{whether to check the object against the JSON Schema of \code{version}}
 }
 \value{
 a named list

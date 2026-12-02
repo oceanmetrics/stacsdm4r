@@ -1,5 +1,13 @@
 # checks shared by the constructors ----
 
+# a released version of the extension, as the constructors take it
+check_version <- function(version) {
+  if (!is_string(version) || !version %in% sdm_versions()) {
+    stop("`version` must be a released version of the SDM extension: ", paste(sdm_versions(), collapse = " or "), call. = FALSE)
+  }
+  version
+}
+
 # validate a set of sdm fields against the bundled schema by placing them where the schema
 # looks: item properties (the four required fields are then enforced) or an asset (any single
 # field is allowed). stops with every problem found.
@@ -51,6 +59,44 @@ as_datetime <- function(x, end = FALSE) {
   x
 }
 
+# one end of sdm:env_datetime as rfc 3339 text; NA_character_ for an open end. the field holds
+# rfc 3339 date-times, whose years run from 0001 to 9999: a year outside of that (a paleo or
+# deep-time period, such as -21000 for the last glacial maximum) has no representation in the
+# specification, and is refused instead of being written as text no reader can parse.
+RFC3339 <- "^[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?([Zz]|[+-][0-9]{2}:[0-9]{2})$"
+as_env_datetime <- function(x, end = FALSE) {
+  if (is.null(x) || (length(x) == 1 && is.na(x))) return(NA_character_)
+  stopifnot("each end of `env_datetime` is one value" = length(x) == 1)
+  if (inherits(x, c("Date", "POSIXt"))) {
+    year <- as.POSIXlt(x, tz = "UTC")$year + 1900
+    if (year < 1 || year > 9999) stop_no_datetime(format(x))
+  } else if (is.numeric(x)) {
+    if (x != round(x)) stop("`env_datetime` ", x, " is not a year: give a whole year, a date or an RFC 3339 date-time.", call. = FALSE)
+    if (x < 1 || x > 9999) stop_no_datetime(format(x, scientific = FALSE))
+    x <- sprintf("%04d", as.integer(x))
+  } else {
+    x <- trimws(as.character(x))
+    # a signed year, a year of five digits or more, or the year 0000
+    if (grepl("^[+-][0-9]", x) || grepl("^[0-9]{5,}(-|$)", x) || grepl("^0+(-|$)", x)) stop_no_datetime(x)
+    if (grepl("^[0-9]{1,4}$", x)) x <- sprintf("%04d", as.integer(x))
+  }
+  out <- as_datetime(x, end = end)
+  if (!grepl(RFC3339, out)) {
+    stop("`env_datetime` '", out, "' is not an RFC 3339 date-time: give a year, a date (YYYY-MM-DD), ",
+         "a date-time such as 2019-01-01T00:00:00Z, or NA for an open end.", call. = FALSE)
+  }
+  out
+}
+
+stop_no_datetime <- function(value, hint = NULL) {
+  cli::cli_abort(c(
+    "{.arg env_datetime} {.val {value}}: the specification has no representation for a year before 0001 or after 9999.",
+    "i" = "{.field sdm:env_datetime} holds RFC 3339 date-times, which cannot express a paleo or deep-time period.",
+    "i" = "Leave {.arg env_datetime} unset and name the period in {.arg method_detail} and in the ODMAP or RMMS record.",
+    hint),
+    class = c("sdm_no_representation", "sdm_invalid"), value = value, call = NULL)
+}
+
 # constructors ----
 
 #' Build the `sdm:` block of an Item or a Collection
@@ -71,7 +117,11 @@ as_datetime <- function(x, end = FALSE) {
 #' @param predictors character vector of predictor names, or a list of [sdm_predictor()] objects
 #'   (and names)
 #' @param env_datetime `c(start, end)` vintage of the environmental layers: RFC 3339 strings,
-#'   `Date`s, `POSIXct`s or years; `NA` for an open end
+#'   `Date`s, `POSIXct`s or years (0001 to 9999); `NA` for an open end. A year outside of that
+#'   range (a paleo period such as `-21000`) is refused with an error of class
+#'   `sdm_no_representation`: the specification has no representation for it. The field is
+#'   returned as a character vector of length two (`NA` for an open end) wrapped in `I()`, which
+#'   both [sdm_to_json()] and `jsonlite::toJSON()` write as a JSON array (`NA` as `null`).
 #' @param climatological `TRUE` when the interval is a representative recurring period
 #' @param month month `1`-`12` of the interval
 #' @param season one of `sdm_vocab("season")`
@@ -84,7 +134,12 @@ as_datetime <- function(x, end = FALSE) {
 #' @param ... further fields: a name without a namespace gets the `sdm:` prefix and is checked
 #'   (the `sdm:` namespace is closed); a namespaced name such as `"myapp:review_status"` passes
 #'   through
-#' @param version version of the extension to check against: `"1.1.0"` or `"1.0.0"`
+#' @param version version of the extension to check against: `"1.1.0"` (default) or `"1.0.0"`.
+#'   Pass the same one as `sdm_version` to [sdm_item()] and [sdm_collection()].
+#' @param check whether to check the block against the JSON Schema of `version` (default
+#'   `TRUE`). With `FALSE` the block is returned as built, for a caller that validates the whole
+#'   document later with [sdm_validate()]; an `env_datetime` that cannot be written is refused
+#'   either way.
 #' @return a named list of `sdm:` fields, ready for [sdm_item()] or [sdm_collection()]
 #' @examples
 #' sdm_props("probability", "gam", "Example Marine Institute", "annual",
@@ -100,13 +155,15 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
                       derived_from = NULL, predictors = NULL, env_datetime = NULL,
                       climatological = NULL, month = NULL, season = NULL, taxon = NULL,
                       taxa = NULL, aggregation = NULL, evaluation = NULL, sql_template = NULL,
-                      ..., version = "1.1.0") {
-  if (is.character(taxon)) taxon <- sdm_taxon(taxon)
-  if (is.character(taxa)) taxa <- lapply(taxa, sdm_taxon)
+                      ..., version = "1.1.0", check = TRUE) {
+  version <- check_version(version)
+  stopifnot(is.logical(check), length(check) == 1, !is.na(check))
+  if (is.character(taxon)) taxon <- sdm_taxon(taxon, version = version, check = check)
+  if (is.character(taxa)) taxa <- lapply(taxa, sdm_taxon, version = version, check = check)
   if (is.character(predictors)) predictors <- as.list(predictors)
   if (!is.null(env_datetime)) {
     stopifnot("`env_datetime` must have two entries: start and end" = length(env_datetime) == 2)
-    env_datetime <- list(as_datetime(env_datetime[[1]]), as_datetime(env_datetime[[2]], end = TRUE))
+    env_datetime <- I(c(as_env_datetime(env_datetime[[1]]), as_env_datetime(env_datetime[[2]], end = TRUE)))
   }
   if (!is.null(month) && is.numeric(month) && all(month == round(month))) month <- as.integer(month)
   props <- compact(list(
@@ -133,6 +190,7 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
   if (anyDuplicated(names(props))) {
     stop("field given twice: ", paste(unique(names(props)[duplicated(names(props))]), collapse = ", "), call. = FALSE)
   }
+  if (!check) return(props)
   check_fields(props, "properties", version, "sdm: block")
   names_of <- vapply(props[["sdm:predictors"]] %||% list(), function(p) if (is.list(p)) p$name else p, character(1))
   if (anyDuplicated(names_of)) {
@@ -149,13 +207,16 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
 #'   a named vector or list
 #' @param group coarse group, e.g. `"fish"`, `"bird"`, `"mammal"`, `"reptile"`, `"invertebrate"`
 #' @param redlist_code IUCN Red List code; see `sdm_vocab("redlist_code")`
+#' @param version version of the extension to check against: `"1.1.0"` (default) or `"1.0.0"`
+#' @param check whether to check the object against the JSON Schema of `version`
 #' @return a named list
 #' @examples
 #' sdm_taxon("Gadus morhua", "Atlantic cod", c(worms = 126436, gbif = 2218468), "fish", "VU")
 #' @export
 #' @concept describe
 sdm_taxon <- function(scientific_name, common_name = NULL, authorities = NULL, group = NULL,
-                      redlist_code = NULL) {
+                      redlist_code = NULL, version = "1.1.0", check = TRUE) {
+  version <- check_version(version)
   if (!is.null(authorities)) {
     stopifnot("`authorities` must be named by authority" = !is.null(names(authorities)))
     authorities <- lapply(as.list(authorities), function(v) {
@@ -168,7 +229,7 @@ sdm_taxon <- function(scientific_name, common_name = NULL, authorities = NULL, g
     group           = group,
     authorities     = authorities,
     redlist_code    = redlist_code))
-  check_fields(list(`sdm:taxon` = taxon), what = "Taxon Object")
+  if (check) check_fields(list(`sdm:taxon` = taxon), version = version, what = "Taxon Object")
   taxon
 }
 
@@ -350,6 +411,9 @@ method_from_algorithm <- function(alg) {
     sdm_slug(a))
 }
 
+# scales of a continuous prediction whose domain is 0 to 1 by definition, as an rmm names them
+RMM_UNIT_SCALES <- c("cloglog", "logistic", "probability", "probability of presence", "probability of occurrence")
+
 #' The `sdm:` block from a Range Model Metadata Standards (RMMS) object
 #'
 #' Maps a `rangeModelMetadata` list (Merow et al. 2019) to the fields of the extension. The
@@ -360,10 +424,21 @@ method_from_algorithm <- function(alg) {
 #' Mapping: `data$occurrence$taxon` to `sdm:taxon` (or `sdm:taxa`),
 #' `data$environment$variableNames` to `sdm:predictors`, `data$environment$yearMin`/`yearMax` to
 #' `sdm:env_datetime`, `model$algorithms` to `sdm:method`, algorithm settings, partition and
-#' threshold rules to `sdm:method_detail`, `prediction$continuous$units`, `minVal`, `maxVal` to
-#' `sdm:value_unit` and `sdm:value_range`, and the numeric statistics of
+#' threshold rules to `sdm:method_detail`, `prediction$continuous$units` to `sdm:value_unit`, and
+#' the numeric statistics of
 #' `assessment$trainingDataStats`, `testingDataStats` and `evaluationDataStats` to
 #' `sdm:evaluation` metrics with the partitions `train`, `validation` and `test`.
+#'
+#' `sdm:value_range` is the nominal domain of the value, and is set only where the prediction
+#' block names it: `c(0, 1)` for a thresholded prediction and for a scale that is bounded by
+#' definition (`prediction$continuous$units`, or `prediction$notes`, naming `cloglog`,
+#' `logistic` or a probability). `prediction$continuous$minVal` and `maxVal` are not used: they
+#' are extrema that were observed (some tools record there the values at the occurrence points
+#' only), not the domain; the observed extrema of a raster go in `raster:bands` statistics,
+#' which [sdm_item_from_raster()] fills. Give `value_range` as an argument for another scale.
+#'
+#' A `yearMin` or `yearMax` before 0001 or after 9999 (a paleo layer) cannot be written as
+#' `sdm:env_datetime` and is refused; pass `env_datetime = NULL` to leave the field unset.
 #'
 #' @param rmm a `rangeModelMetadata` object, or a list of the same shape
 #' @param source_authority originating authority; default the RMMS `authorship$names`
@@ -412,8 +487,18 @@ sdm_from_rmm <- function(rmm, source_authority = NULL, response_type = NULL,
 
   year_min <- rmm_get(rmm, "data", "environment", "yearMin")
   year_max <- rmm_get(rmm, "data", "environment", "yearMax")
-  lo <- rmm_get(rmm, "prediction", "continuous", "minVal")
-  hi <- rmm_get(rmm, "prediction", "continuous", "maxVal")
+  if (!"env_datetime" %in% names(given)) {
+    for (y in c(year_min, year_max)) {
+      if (is.numeric(y) && !is.na(y) && (y < 1 || y > 9999)) {
+        stop_no_datetime(format(y, scientific = FALSE), c(
+          "i" = "The year is {.code data$environment$yearMin} or {.code yearMax} of the rmm: pass {.code env_datetime = NULL} to leave the field unset."))
+      }
+    }
+  }
+  # the nominal domain, where the prediction block names a scale that is bounded by definition
+  scale   <- tolower(trimws(as.character(c(unlist(rmm_get(rmm, "prediction", "continuous", "units")),
+                                           unlist(rmm_get(rmm, "prediction", "notes"))))))
+  bounded <- any(scale %in% RMM_UNIT_SCALES)
 
   stats_of <- function(slot, partition) {
     s <- rmm_get(rmm, "assessment", slot)
@@ -431,7 +516,7 @@ sdm_from_rmm <- function(rmm, source_authority = NULL, response_type = NULL,
     source_authority  = paste(unlist(authority), collapse = "; "),
     temporal_interval = temporal_interval,
     value_unit        = if (has_thr) "unitless" else rmm_get(rmm, "prediction", "continuous", "units"),
-    value_range       = if (has_thr) c(0, 1) else if (is.numeric(lo) && is.numeric(hi)) c(lo, hi),
+    value_range       = if (has_thr || bounded) c(0, 1),
     method_detail     = if (nzchar(detail)) detail,
     predictors        = if (!is.null(rmm_get(rmm, "data", "environment", "variableNames"))) as.character(unlist(rmm_get(rmm, "data", "environment", "variableNames"))),
     env_datetime      = if (!is.null(year_min) || !is.null(year_max)) list(year_min %||% NA, year_max %||% NA),

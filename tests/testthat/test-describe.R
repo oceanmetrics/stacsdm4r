@@ -89,10 +89,22 @@ test_that("predictors are names or Predictor Objects with unique names", {
 
 test_that("env_datetime takes years, dates and an open end", {
   p <- sdm_props("probability", "gam", "x", env_datetime = c(2000, 2019))
-  expect_equal(p[["sdm:env_datetime"]], list("2000-01-01T00:00:00Z", "2019-12-31T23:59:59Z"))
+  # a character vector of length two, which serialises as a json array
+  expect_identical(p[["sdm:env_datetime"]], I(c("2000-01-01T00:00:00Z", "2019-12-31T23:59:59Z")))
   open_end <- sdm_props("probability", "gam", "x", env_datetime = list(as.Date("2000-03-01"), NA))
-  expect_equal(open_end[["sdm:env_datetime"]], list("2000-03-01T00:00:00Z", NULL))
+  expect_identical(open_end[["sdm:env_datetime"]], I(c("2000-03-01T00:00:00Z", NA)))
   expect_match(sdm_to_json(open_end, pretty = FALSE), '"sdm:env_datetime":["2000-03-01T00:00:00Z",null]', fixed = TRUE)
+  # jsonlite alone writes the same array
+  expect_match(as.character(jsonlite::toJSON(open_end, auto_unbox = TRUE, na = "null")),
+               '"sdm:env_datetime":["2000-03-01T00:00:00Z",null]', fixed = TRUE)
+  both_open <- sdm_props("probability", "gam", "x", env_datetime = c(NA, NA))
+  expect_match(sdm_to_json(both_open, pretty = FALSE), '"sdm:env_datetime":[null,null]', fixed = TRUE)
+  # a year of fewer than four digits is padded; a date-time passes through
+  early <- sdm_props("probability", "gam", "x", env_datetime = list(950, "1850-06-30T12:00:00+02:00"))
+  expect_identical(unclass(early[["sdm:env_datetime"]]), c("0950-01-01T00:00:00Z", "1850-06-30T12:00:00+02:00"))
+  expect_identical(unclass(sdm_props("probability", "gam", "x", env_datetime = c("1", "2019-06-30"))[["sdm:env_datetime"]]),
+                   c("0001-01-01T00:00:00Z", "2019-06-30T23:59:59Z"))
+  expect_true(sdm_validate(fx_item(props = open_end))$ok)
 })
 
 test_that("version 1.0.0 rejects what 1.1.0 added", {
@@ -148,6 +160,64 @@ test_that("Aggregation and Spatial Key Objects check their one required key and 
   expect_error(sdm_spatial_key(""), "column")
 })
 
+# regression: a paleo period has no representation in the specification ----
+test_that("env_datetime refuses a year before 0001 or after 9999 instead of writing it", {
+  paleo <- list(c(-21000, -21000), c(-21000, 1950), c(0, 100), c(1950, 12000), c("-21000", "1950"),
+                c("-021000-01-01T00:00:00Z", "1950"), c("+12000-01-01", NA), c("0000", "1950"), c("21000", NA))
+  for (ed in paleo) {
+    cond <- tryCatch(sdm_props("suitability", "maxent", "x", env_datetime = ed), error = function(e) e)
+    expect_s3_class(cond, "sdm_no_representation")
+    expect_s3_class(cond, "sdm_invalid")
+    expect_match(conditionMessage(cond), "the specification has no representation for a year before 0001 or after 9999", fixed = TRUE)
+    expect_match(conditionMessage(cond), "Leave `env_datetime` unset", fixed = TRUE)
+  }
+  expect_equal(tryCatch(sdm_props("suitability", "maxent", "x", env_datetime = c(-21000, 1950)), error = function(e) e)$value, "-21000")
+  # it is refused without the schema check too: nothing unreadable is ever returned
+  expect_error(sdm_props("suitability", "maxent", "x", env_datetime = c(-21000, -21000), check = FALSE), class = "sdm_no_representation")
+  # a Date before year 1
+  old <- structure(-800000, class = "Date")
+  expect_error(sdm_props("suitability", "maxent", "x", env_datetime = list(old, NA)), class = "sdm_no_representation")
+  # text that is no date-time at all is refused as such
+  expect_error(sdm_props("suitability", "maxent", "x", env_datetime = c("21 ka BP", "present")), "is not an RFC 3339 date-time")
+  expect_error(sdm_props("suitability", "maxent", "x", env_datetime = c(2019.5, 2020)), "is not a year")
+})
+
+test_that("an rmm with paleo years is refused with the way out, and env_datetime = NULL leaves the field unset", {
+  rmm <- list(authorship = list(names = "Example Marine Institute"),
+              data = list(occurrence = list(taxon = "Gadus morhua"), environment = list(yearMin = -21000, yearMax = -21000)),
+              model = list(algorithms = "maxnet"))
+  cond <- tryCatch(sdm_from_rmm(rmm), error = function(e) e)
+  expect_s3_class(cond, "sdm_no_representation")
+  expect_match(conditionMessage(cond), "-21000", fixed = TRUE)
+  expect_match(conditionMessage(cond), "pass `env_datetime = NULL`", fixed = TRUE)
+  p <- sdm_from_rmm(rmm, env_datetime = NULL)
+  expect_false("sdm:env_datetime" %in% names(p))
+  expect_equal(p[["sdm:method"]], "maxent")
+})
+
+# check = FALSE and version ----
+test_that("check = FALSE returns the block as built, without the schema check", {
+  expect_error(sdm_props("abundance", "gam", "x"), class = "sdm_invalid")
+  p <- sdm_props("abundance", "gam", "x", value_range = c(0, 1, 2), check = FALSE)
+  expect_equal(p[["sdm:response_type"]], "abundance")
+  expect_equal(unclass(p[["sdm:value_range"]]), c(0, 1, 2))
+  # the document is then judged as a whole
+  expect_false(sdm_validate(utils::modifyList(fx_item(), list(properties = p)))$ok)
+  expect_error(sdm_props("density", "gam", "x", check = NA), "is.na")
+  expect_equal(sdm_taxon("Gadus morhua", redlist_code = "ZZ", check = FALSE)$redlist_code, "ZZ")
+})
+
+test_that("version = '1.0.0' gives the checks of 1.0.0 on the block and the Taxon Object", {
+  # richness and the Predictor Object came with 1.1.0
+  expect_equal(sdm_props("richness", "derived_merge", "x")[["sdm:response_type"]], "richness")
+  expect_error(sdm_props("richness", "derived_merge", "x", version = "1.0.0"), "response_type: must be one of", class = "sdm_invalid")
+  expect_error(sdm_props("density", "gam", "x", predictors = list(sdm_predictor("depth")), version = "1.0.0"), class = "sdm_invalid")
+  expect_equal(sdm_props("density", "gam", "x", predictors = "depth", version = "1.0.0")[["sdm:predictors"]], list("depth"))
+  expect_equal(sdm_taxon("Gadus morhua", version = "1.0.0")$scientific_name, "Gadus morhua")
+  expect_error(sdm_props("density", "gam", "x", version = "2.0.0"), "released version of the SDM extension: 1.1.0 or 1.0.0")
+  expect_error(sdm_taxon("Gadus morhua", version = "0.9"), "released version")
+})
+
 # rmms ----
 rmm_fx <- list(
   authorship = list(names = "Example Marine Institute"),
@@ -167,7 +237,7 @@ test_that("an rmms list maps to the sdm: block", {
   expect_equal(p[["sdm:source_authority"]], "Example Marine Institute")
   expect_equal(p[["sdm:taxon"]]$scientific_name, "Bassaricyon alleni")
   expect_equal(unlist(p[["sdm:predictors"]]), c("bio1", "bio12"))
-  expect_equal(p[["sdm:env_datetime"]], list("1970-01-01T00:00:00Z", "2000-12-31T23:59:59Z"))
+  expect_identical(unclass(p[["sdm:env_datetime"]]), c("1970-01-01T00:00:00Z", "2000-12-31T23:59:59Z"))
   expect_equal(p[["sdm:value_unit"]], "cloglog")
   expect_equal(unclass(p[["sdm:value_range"]]), c(0, 1))
   expect_match(p[["sdm:method_detail"]], "algorithm maxnet; clamping TRUE, featureSet LQ; partition block")
@@ -175,6 +245,28 @@ test_that("an rmms list maps to the sdm: block", {
   expect_equal(vapply(m, `[[`, "", "partition"), c("train", "validation", "test"))
   expect_equal(vapply(m, `[[`, 0, "value"), c(0.91, 0.84, 0.8))
   expect_true(sdm_validate(fx_item(props = p))$ok)
+})
+
+# regression: sdm:value_range is the nominal domain, not the extrema an rmm records ----
+test_that("value_range comes from the scale the prediction block names, never from minVal and maxVal", {
+  rmm <- function(prediction) list(authorship = list(names = "x"), data = list(occurrence = list(taxon = "Gadus morhua")),
+                                   model = list(algorithms = "maxnet"), prediction = prediction)
+  # extrema recorded at the occurrence points, as some tools do: not a domain
+  at_occs <- sdm_from_rmm(rmm(list(continuous = list(minVal = 0.31, maxVal = 0.87))))
+  expect_false("sdm:value_range" %in% names(at_occs))
+  # the scale is named in units, or in the notes
+  expect_equal(unclass(sdm_from_rmm(rmm(list(continuous = list(units = "cloglog", minVal = 0.31, maxVal = 0.87))))[["sdm:value_range"]]), c(0, 1))
+  expect_equal(unclass(sdm_from_rmm(rmm(list(notes = "logistic", continuous = list(minVal = 0.2, maxVal = 0.6))))[["sdm:value_range"]]), c(0, 1))
+  expect_equal(unclass(sdm_from_rmm(rmm(list(continuous = list(units = "Probability of presence"))))[["sdm:value_range"]]), c(0, 1))
+  # an unbounded scale, or none: unset
+  expect_false("sdm:value_range" %in% names(sdm_from_rmm(rmm(list(notes = "raw", continuous = list(minVal = 0, maxVal = 0.004))))))
+  expect_false("sdm:value_range" %in% names(sdm_from_rmm(rmm(list(continuous = list(units = "relative occurrence rate"))))))
+  expect_false("sdm:value_range" %in% names(sdm_from_rmm(rmm(NULL))))
+  # a note that only mentions a scale does not set it
+  expect_false("sdm:value_range" %in% names(sdm_from_rmm(rmm(list(notes = "not a probability; see the logistic variant")))))
+  # a thresholded prediction is 0 or 1; an argument takes precedence
+  expect_equal(unclass(sdm_from_rmm(rmm(list(binary = list(thresholdRule = "p10"))))[["sdm:value_range"]]), c(0, 1))
+  expect_equal(unclass(sdm_from_rmm(rmm(list(notes = "raw")), value_range = c(0, 100))[["sdm:value_range"]]), c(0, 100))
 })
 
 test_that("a thresholded rmm is a range; arguments override; a missing authority is asked for", {

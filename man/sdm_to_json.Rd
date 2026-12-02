@@ -4,12 +4,17 @@
 \alias{sdm_to_json}
 \title{Serialise a STAC document to JSON}
 \usage{
-sdm_to_json(x, pretty = TRUE)
+sdm_to_json(x, pretty = TRUE, arrays = c("expanded", "inline"))
 }
 \arguments{
 \item{x}{a document as a nested list}
 
 \item{pretty}{indent the output}
+
+\item{arrays}{layout of an array of scalars (\code{bbox}, \code{stac_extensions}, \code{roles},
+\code{sdm:value_range}, a coordinate pair, ...) in pretty output: \code{"expanded"} (default) writes
+one element per line, \code{"inline"} writes the array on one line. Arrays of objects and of
+arrays are laid out the same either way, and the two layouts parse to the same document.}
 }
 \value{
 a JSON string
@@ -24,7 +29,9 @@ wrapped in \code{I()}. Empty \code{assets} and \code{properties} are written as 
 and numbers with full precision.
 }
 \examples{
-sdm_to_json(list(type = "Feature", stac_extensions = sdm_extension(), assets = list(
-  data = list(href = "https://example.org/surface.tif", roles = "data"))))
+doc <- list(type = "Feature", stac_extensions = sdm_extension(), bbox = c(-71, 40, -65, 45),
+  assets = list(data = list(href = "https://example.org/surface.tif", roles = "data")))
+sdm_to_json(doc)
+cat(sdm_to_json(doc, arrays = "inline"))
 }
 \concept{assemble}

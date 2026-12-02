@@ -25,14 +25,27 @@ Describe, convert, assemble, validate and publish species distribution models as
 
 ## Install
 
-The package is not on CRAN. From a checkout:
+The package is not on CRAN. From GitHub:
 
 ```r
-devtools::install("stacsdm4r")
+# install.packages("remotes")
+remotes::install_github("oceanmetrics/stacsdm4r")
 ```
+
+The repository, <https://github.com/oceanmetrics/stacsdm4r>, is private for now: until it is
+public this needs a GitHub account with access to it and a personal access token in `GITHUB_PAT`,
+and the documentation site (<https://oceanmetrics.github.io/stacsdm4r/>) is not published. From a
+checkout, `devtools::install("stacsdm4r")` needs neither.
 
 `terra`, `sf` and `arrow` are optional: they are needed by the converters and the item index, not
 by describing, assembling, validating or publishing.
+
+`jsonvalidate`, and with it `V8`, is a hard dependency. Every constructor checks what it builds
+against the JSON Schema of the extension, and `sdm_item()`, `sdm_collection()` and `sdm_publish()`
+validate by default: with the validator only suggested, those checks would be skipped, or fail,
+on an install without it, and a package whose point is that a wrong value fails early would
+write unchecked documents. `V8` installs from a binary on macOS and Windows; on Linux it builds
+against the system `libv8` or a static build that its installer downloads.
 
 ## Example
 
@@ -63,8 +76,8 @@ str(item$assets$data[c("type", "proj:code", "proj:shape", "file:size", "file:che
 #>  $ type         : chr "image/tiff; application=geotiff; profile=cloud-optimized"
 #>  $ proj:code    : chr "EPSG:4326"
 #>  $ proj:shape   : num [1:2] 60 80
-#>  $ file:size    : num 19007
-#>  $ file:checksum: chr "122026d9eb0e8ca34041138d6f474b52caf0ec0cfcc16920f77d2e1654a15f9fcf7d"
+#>  $ file:size    : num 19095
+#>  $ file:checksum: chr "12207daf2baf3e31d621ef103a914171a5474a8b237f9e190a8572264720d2e12b0b"
 ```
 
 Write a static catalog and validate it. `conformant` opens the files; advice lists what the
@@ -132,7 +145,8 @@ str(cells$asset[c("type", "sdm:spatial_key", "table:row_count")])
 #>  $ table:row_count: int 2
 ```
 
-Diagnostics from a fitted model (`maxnet`, `ENMevaluation`, `mgcv::gam`, or a plain list):
+Diagnostics from a fitted model (`maxnet`, a `maxent.jar` model of `dismo` or `predicts`,
+`ENMevaluation`, `mgcv::gam`, or a plain list):
 
 
 ``` r
@@ -170,9 +184,14 @@ Item ids the server does not take (lower-case slugs, no `--`, never `v` and digi
 of file it does not store (it stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV), and
 the quota, counting each Item document with its files. An asset with an `https://` href stays
 where it is and costs nothing. Errors of the API are classed conditions (`sdm_api_quota_exceeded`,
-`sdm_api_too_large`, `sdm_api_invalid_item`, ...) carrying the server's own fields. The base URL
-is `https://publish.oceanmetrics.io/v1`, or the argument `api`, or the environment variable
-`STACSDM_API`.
+`sdm_api_too_large`, `sdm_api_invalid_item`, ...) carrying the server's own fields; the
+client-side quota error (`sdm_quota_exceeded`) carries the address for more room in
+`upgrade_url`. The server takes one publish or removal at a time for an account and answers
+another with HTTP 409 `publish_in_progress`: the client waits (as long as `Retry-After` says)
+and sends the request again, three times in all unless `tries` says otherwise, and then stops
+with `sdm_api_publish_in_progress`. With `review = TRUE` the answers to the review submissions
+come back in `$review`. The base URL is `https://publish.oceanmetrics.io/v1`, or the argument
+`api`, or the environment variable `STACSDM_API`.
 
 ## External tools
 
@@ -191,9 +210,18 @@ sdm_tools()[, c("tool", "available", "used_by")]
 ```
 
 PMTiles need `tippecanoe` on the `PATH` or the R package `freestiler`; without either
-`sdm_polygons(pmtiles = FALSE)` still writes GeoParquet. When Portolan's `rashid` is on the
-`PATH`, `sdm_validate(dir, level = "conformant")` runs it too and keeps its findings on STAC
-structure, asset bytes and hosting, with their rule ids.
+`sdm_polygons(pmtiles = FALSE)` still writes GeoParquet. With `sf` installed, `sdm_cog()` embeds
+the statistics of each band in the file.
+
+When Portolan's [`rashid`](https://github.com/portolan-sdi/rashid) is on the `PATH`,
+`sdm_validate(dir, level = "conformant")` runs it too (`rashid check --json`). The minimum
+supported version is **0.5.1**; an older one is named in a warning and not used. `rashid`'s own
+severity decides: what it calls an error is an error, its warnings and infos are advice, each
+with its rule id (`PTL-...`), JSON pointer and fix hint. The rule families kept are GEN, STR,
+EXT, DAT, ZAR and LIV (readable tree, valid STAC, declared extensions, asset bytes, hosting); the
+findings of its metadata pass, which enforces Portolan's own profile and cannot be switched off,
+are left out. With `base_url` its live pass probes that server for range requests and CORS.
+`rashid = "never"` skips it.
 
 ## The specification is bundled
 
@@ -214,11 +242,23 @@ table(valid = fixtures$valid, schema = fixtures$schema)
 
 ## Limits to know
 
+Known gaps of the specification, which the package reports and does not work around:
+
+- A period before the year 0001 or after 9999 (a paleo or deep-time layer, such as the last
+  glacial maximum at -21000) has no representation: `sdm:env_datetime` holds RFC 3339
+  date-times. `sdm_props()` refuses such a year with an error of class `sdm_no_representation`
+  and does not write it; leave the field unset and name the period in `sdm:method_detail`.
 - A keyed table cannot say which column holds the value: the extension has no field for it, so
   `sdm_keyed_table()` only describes the columns in `table:columns`.
 - An uncertainty asset of type `ci_lower`, `ci_upper` or `quantile` cannot state its level in a
   field; `sdm_validate()` advises putting it in the asset title or description.
 - `sdm:temporal_interval` has no `weekly` or `daily` value.
+
+Other limits:
+
+- The curves of a `maxent.jar` model are computed in R from the model's `lambdas`, without Java.
+  The comparison with `maxent.jar`'s own predictions is a test that runs only where Java is
+  installed.
 - The dictionary of the ODMAP application is GPL-3 and is not bundled; `sdm_odmap_read()` reads the
   CSV a user exports from it.
 

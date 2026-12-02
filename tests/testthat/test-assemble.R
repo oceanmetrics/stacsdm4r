@@ -57,6 +57,81 @@ test_that("sdm_read keeps where the document came from, and sdm_write drops it",
   expect_error(sdm_read(file.path(tempdir(), "no-such.json")), "not found")
 })
 
+test_that("arrays of scalars can be written on one line, and parse to the same document", {
+  item <- fx_item(props = sdm_props("probability", "gam", "x", value_range = c(0, 1), env_datetime = c(2019, NA),
+                                    predictors = list(sdm_predictor("depth"), "sst")))
+  wide <- sdm_to_json(item, arrays = "inline")
+  tall <- sdm_to_json(item)
+  expect_identical(tall, sdm_to_json(item, arrays = "expanded"))
+  expect_identical(jsonlite::fromJSON(wide, simplifyVector = FALSE), jsonlite::fromJSON(tall, simplifyVector = FALSE))
+  expect_lt(length(strsplit(wide, "\n")[[1]]), length(strsplit(tall, "\n")[[1]]))
+  expect_match(wide, '"bbox": [-71, 40, -65, 45]', fixed = TRUE)
+  expect_match(wide, '"sdm:value_range": [0, 1]', fixed = TRUE)
+  expect_match(wide, '"sdm:env_datetime": ["2019-01-01T00:00:00Z", null]', fixed = TRUE)
+  expect_match(wide, sprintf('"stac_extensions": ["%s"]', sdm_extension()), fixed = TRUE)
+  # an array of one stays an array; coordinates are pairs on a line
+  expect_match(wide, '"roles": ["data"]', fixed = TRUE)
+  expect_match(wide, "[-71, 40]", fixed = TRUE)
+  # the default layout has one element per line
+  expect_match(tall, '"bbox": \\[\n\\s+-71,\n')
+  # arrays of objects, and arrays that mix strings with objects, are laid out as before
+  expect_match(wide, '"sdm:predictors": \\[\n\\s+\\{')
+  # an array that mixes kinds of scalars cannot be a vector and keeps every value
+  mixed <- sdm_to_json(list(values = list("a", 1, TRUE, NULL)), arrays = "inline")
+  expect_identical(jsonlite::fromJSON(mixed, simplifyVector = FALSE)$values, list("a", 1L, TRUE, NULL))
+  expect_match(sdm_to_json(list(interval = list(list(NULL, NULL))), arrays = "inline", pretty = FALSE), '{"interval":[[null,null]]}', fixed = TRUE)
+  expect_match(sdm_to_json(list(keywords = list()), arrays = "inline", pretty = FALSE), '{"keywords":[]}', fixed = TRUE)
+  expect_error(sdm_to_json(item, arrays = "compact"), "should be one of")
+  # the file writer takes the same option, and the result validates as it stands
+  f <- file.path(fx_dir(), "item.json")
+  sdm_write(item, f, arrays = "inline")
+  expect_identical(paste(readLines(f), collapse = "\n"), wide)
+  expect_true(sdm_validate(f)$ok)
+})
+
+# versions ----
+test_that("sdm_version and stac_version stamp an Item and a Collection for a 1.0.0 writer", {
+  props <- sdm_props("suitability", "gam", "Example Marine Institute", version = "1.0.0")
+  asset <- sdm_asset("https://example.org/sdm/gadus_morhua.tif", version = "1.0.0")
+  item  <- sdm_item("example-gadus_morhua", props, list(data = asset), bbox = c(-71, 40, -65, 45), datetime = "2019-01-01",
+                    sdm_version = "1.0.0", stac_version = "1.0.0")
+  expect_equal(item$stac_version, "1.0.0")
+  expect_equal(unlist(item$stac_extensions), sdm_extension("1.0.0"))
+  expect_equal(sdm_validate(item)$schema, "sdm-1.0.0")
+  # the Item gets the checks of the version it names: richness came with 1.1.0
+  rich <- sdm_props("richness", "derived_merge", "x")
+  expect_error(sdm_item("r", rich, bbox = c(0, 0, 1, 1), datetime = "2019-01-01", sdm_version = "1.0.0"), "response_type", class = "sdm_invalid")
+  expect_equal(sdm_item("r", rich, bbox = c(0, 0, 1, 1), datetime = "2019-01-01")$stac_version, "1.1.0")
+  # under stac 1.0.0 item_assets is an extension, under 1.1.0 a core field
+  ia   <- list(data = list(type = "image/tiff; application=geotiff; profile=cloud-optimized", roles = list("data")))
+  coll <- sdm_collection("example", "Example surfaces", list(item), item_assets = ia, sdm_version = "1.0.0", stac_version = "1.0.0")
+  expect_equal(coll$stac_version, "1.0.0")
+  expect_true("https://stac-extensions.github.io/item-assets/v1.0.0/schema.json" %in% unlist(coll$stac_extensions))
+  expect_equal(utils::tail(unlist(coll$stac_extensions), 1), sdm_extension("1.0.0"))
+  expect_equal(sdm_validate(coll)$schema, "sdm-1.0.0")
+  new <- sdm_collection("example", "Example surfaces", list(fx_item()), item_assets = ia)
+  expect_false(any(grepl("item-assets", unlist(new$stac_extensions))))
+  # a static catalog written for stac 1.0.0 gets a root catalog of the same version
+  dir <- fx_dir()
+  sdm_write_catalog(dir, coll, list(item), index = FALSE)
+  expect_equal(sdm_read(file.path(dir, "catalog.json"))$stac_version, "1.0.0")
+  expect_true(sdm_validate(dir)$ok)
+  expect_equal(sdm_catalog("node", "A node", stac_version = "1.0.0")$stac_version, "1.0.0")
+  expect_equal(sdm_catalog("node", "A node")$stac_version, "1.1.0")
+  expect_error(sdm_item("r", rich, datetime = "2019-01-01", stac_version = "0.9.0"), "`stac_version` must be one of: 1.1.0, 1.0.0")
+  expect_error(sdm_collection("example", "x", list(item), stac_version = "2.0"), "stac_version")
+  expect_error(sdm_item("r", rich, datetime = "2019-01-01", sdm_version = "3.0.0"), "released version of the SDM extension")
+})
+
+test_that("an asset is checked against the version asked for", {
+  # the spatial key came with 1.1.0
+  key <- sdm_spatial_key("h3", "h3", resolution = 5)
+  expect_equal(sdm_asset("https://example.org/cells.parquet", spatial_key = key)[["sdm:spatial_key"]]$scheme, "h3")
+  expect_error(sdm_asset("https://example.org/cells.parquet", spatial_key = key, version = "1.0.0"), "spatial_key", class = "sdm_invalid")
+  expect_equal(sdm_asset("https://example.org/se.tif", roles = "uncertainty", version = "1.0.0")$roles, list("uncertainty"))
+  expect_error(sdm_asset("https://example.org/se.tif", version = "1.2.0"), "released version")
+})
+
 # pieces ----
 test_that("an asset gets its sdm fields prefixed, and size and checksum from a local file", {
   a <- sdm_asset("https://example.org/se.tif", roles = "uncertainty", title = "SE", uncertainty_type = "se", of = "data", month = 2)

@@ -11,7 +11,8 @@ sdm_asset(
   description = NULL,
   type = sdm_media_type(href),
   path = NULL,
-  ...
+  ...,
+  version = "1.1.0"
 )
 }
 \arguments{
@@ -32,6 +33,9 @@ sdm_asset(
 (\code{uncertainty_type = "se"}, \code{of = "data"}, \code{diagnostic = "roc"}, \code{predictor = "depth"},
 \code{report_standard = "odmap"}, \code{spatial_key = sdm_spatial_key(...)}, \code{month = 2},
 \code{season = "winter"}); a namespaced name such as \code{"raster:bands"} passes through}
+
+\item{version}{version of the extension to check the \verb{sdm:} fields against: \code{"1.1.0"}
+(default) or \code{"1.0.0"}}
 }
 \value{
 a named list

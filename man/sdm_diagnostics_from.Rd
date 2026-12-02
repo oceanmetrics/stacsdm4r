@@ -5,6 +5,8 @@
 \alias{sdm_diagnostics_from.default}
 \alias{sdm_diagnostics_from.list}
 \alias{sdm_diagnostics_from.maxnet}
+\alias{sdm_diagnostics_from.MaxEnt}
+\alias{sdm_diagnostics_from.MaxEnt_model}
 \alias{sdm_diagnostics_from.ENMevaluation}
 \alias{sdm_diagnostics_from.gam}
 \title{Diagnostics bundle from a fitted model}
@@ -26,6 +28,22 @@ sdm_diagnostics_from(x, path = NULL, ...)
   ...
 )
 
+\method{sdm_diagnostics_from}{MaxEnt}(
+  x,
+  path = NULL,
+  type = c("cloglog", "logistic", "raw"),
+  n_points = 50,
+  ...
+)
+
+\method{sdm_diagnostics_from}{MaxEnt_model}(
+  x,
+  path = NULL,
+  type = c("cloglog", "logistic", "raw"),
+  n_points = 50,
+  ...
+)
+
 \method{sdm_diagnostics_from}{ENMevaluation}(x, path = NULL, model = NULL, n_points = 50, ...)
 
 \method{sdm_diagnostics_from}{gam}(x, path = NULL, n_points = 50, n_permutations = 5, ...)
@@ -41,15 +59,16 @@ sdm_diagnostics_from(x, path = NULL, ...)
 
 \item{p}{for \code{maxnet}: the 0/1 vector that goes with \code{data} (1 presence, 0 background)}
 
-\item{type}{for \code{maxnet}: scale of the response, one of \code{"cloglog"}, \code{"logistic"},
-\code{"exponential"}, \code{"link"}}
+\item{type}{scale of the response. For \code{maxnet} one of \code{"cloglog"}, \code{"logistic"},
+\code{"exponential"}, \code{"link"}; for a \code{maxent.jar} model one of \code{"cloglog"}, \code{"logistic"}, \code{"raw"}}
 
 \item{n_points}{number of points of a response curve}
 
 \item{n_permutations}{repeats of the permutation importance}
 
-\item{model}{for \code{ENMevaluation}: which model, as a value of \code{tune.args} or a row number of
-the results table; default the one with the lowest AICc, else the first}
+\item{model}{for \code{ENMevaluation}: which model, as a value of \code{tune.args} (or, without that
+column, a name of the model list) or a row number of the results table; default the one
+with the lowest AICc, else the first}
 }
 \value{
 a bundle of class \code{sdm_diagnostics}
@@ -63,9 +82,15 @@ object and returns a diagnostics bundle (see \code{\link[=sdm_diagnostics]{sdm_d
 \item \code{maxnet}: marginal response curves (each predictor over its training range, the others at
 their sample means). With \code{data} and \code{p}, also permutation importance and the training
 ROC curve and AUC.
+\item \code{MaxEnt} (package dismo) and \code{MaxEnt_model} (package predicts), the models \code{maxent.jar}
+fits: marginal response curves, computed in R from the features and coefficients the model
+object holds (its \code{lambdas}), so that neither Java nor the modelling package is needed; the
+variable importance and the AUC that \code{maxent.jar} reported.
 \item \code{ENMevaluation} (package ENMeval): the metrics of the chosen model from the results table
 (training AUC, validation AUC, the continuous Boyce index), the variable importance ENMeval
-recorded, and for a \code{maxnet} model its response curves.
+recorded, and for a \code{maxnet} or a \code{maxent.jar} model its response curves. An evaluation
+whose results have no \code{tune.args} (an algorithm without tuning, such as BIOCLIM) names its
+models by the names of the model list, else by row number.
 \item \code{gam} (package mgcv): each one-dimensional smooth as a curve of type \code{smooth} with an
 interval of two standard errors, deviance explained, and for a binomial model the training
 ROC curve, AUC and permutation importance.

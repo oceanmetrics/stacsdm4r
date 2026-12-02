@@ -302,9 +302,15 @@ marginal_curves <- function(predict_fun, reference, ranges, levels = list(), n =
 #' - `maxnet`: marginal response curves (each predictor over its training range, the others at
 #'   their sample means). With `data` and `p`, also permutation importance and the training
 #'   ROC curve and AUC.
+#' - `MaxEnt` (package dismo) and `MaxEnt_model` (package predicts), the models `maxent.jar`
+#'   fits: marginal response curves, computed in R from the features and coefficients the model
+#'   object holds (its `lambdas`), so that neither Java nor the modelling package is needed; the
+#'   variable importance and the AUC that `maxent.jar` reported.
 #' - `ENMevaluation` (package ENMeval): the metrics of the chosen model from the results table
 #'   (training AUC, validation AUC, the continuous Boyce index), the variable importance ENMeval
-#'   recorded, and for a `maxnet` model its response curves.
+#'   recorded, and for a `maxnet` or a `maxent.jar` model its response curves. An evaluation
+#'   whose results have no `tune.args` (an algorithm without tuning, such as BIOCLIM) names its
+#'   models by the names of the model list, else by row number.
 #' - `gam` (package mgcv): each one-dimensional smooth as a curve of type `smooth` with an
 #'   interval of two standard errors, deviance explained, and for a binomial model the training
 #'   ROC curve, AUC and permutation importance.
@@ -348,8 +354,8 @@ sdm_diagnostics_from.list <- function(x, path = NULL, ...) {
 #' @rdname sdm_diagnostics_from
 #' @param data for `maxnet`: data frame of the predictors at the presence and background points
 #' @param p for `maxnet`: the 0/1 vector that goes with `data` (1 presence, 0 background)
-#' @param type for `maxnet`: scale of the response, one of `"cloglog"`, `"logistic"`,
-#'   `"exponential"`, `"link"`
+#' @param type scale of the response. For `maxnet` one of `"cloglog"`, `"logistic"`,
+#'   `"exponential"`, `"link"`; for a `maxent.jar` model one of `"cloglog"`, `"logistic"`, `"raw"`
 #' @param n_points number of points of a response curve
 #' @param n_permutations repeats of the permutation importance
 #' @export
@@ -376,22 +382,175 @@ sdm_diagnostics_from.maxnet <- function(x, path = NULL, data = NULL, p = NULL, t
   sdm_diagnostics(curves, importance, evaluation, path = path, ...)
 }
 
+# maxent.jar models ----
+
+# the features of a maxent.jar model from its lambdas (one text line per feature: name,
+# coefficient, minimum, maximum; and four constants). kinds: linear `v`, quadratic `v^2`,
+# product `a*b`, threshold `(t<v)`, forward hinge `'v`, reverse hinge `` `v ``, categorical `(v=k)`.
+maxent_lambdas <- function(lambdas) {
+  lines <- trimws(unlist(strsplit(paste(lambdas, collapse = "\n"), "\n", fixed = TRUE)))
+  parts <- strsplit(lines[nzchar(lines)], ",\\s*")
+  const <- Filter(function(p) length(p) == 2, parts)
+  const <- stats::setNames(suppressWarnings(as.numeric(vapply(const, `[`, "", 2))), vapply(const, `[`, "", 1))
+  feat  <- Filter(function(p) length(p) == 4, parts)
+  need  <- c("linearPredictorNormalizer", "densityNormalizer", "entropy")
+  if (!length(feat) || anyNA(const[need])) {
+    stop("the lambdas of the MaxEnt model could not be read: expected feature lines (name, lambda, min, max) and the constants ",
+         paste(need, collapse = ", "), call. = FALSE)
+  }
+  name <- vapply(feat, `[`, "", 1)
+  kind <- ifelse(grepl("^\\(.+<.+\\)$", name), "threshold",
+          ifelse(grepl("^\\(.+=.+\\)$", name), "categorical",
+          ifelse(startsWith(name, "'"), "hinge",
+          ifelse(startsWith(name, "`"), "reverse_hinge",
+          ifelse(endsWith(name, "^2"), "quadratic",
+          ifelse(grepl("*", name, fixed = TRUE), "product", "linear"))))))
+  inner <- sub("^\\((.*)\\)$", "\\1", name)
+  var1  <- ifelse(kind == "threshold", sub("^[^<]*<", "", inner),
+           ifelse(kind == "categorical", sub("=[^=]*$", "", inner),
+           ifelse(kind %in% c("hinge", "reverse_hinge"), substring(name, 2),
+           ifelse(kind == "quadratic", sub("\\^2$", "", name),
+           ifelse(kind == "product", sub("\\*.*$", "", name), name)))))
+  features <- data.frame(
+    name   = name, kind = kind, var = var1,
+    var2   = ifelse(kind == "product", sub("^[^*]*\\*", "", name), NA_character_),
+    level  = suppressWarnings(as.numeric(ifelse(kind == "threshold", sub("<.*$", "", inner),
+                                         ifelse(kind == "categorical", sub("^.*=", "", inner), NA)))),
+    lambda = as.numeric(vapply(feat, `[`, "", 2)),
+    min    = as.numeric(vapply(feat, `[`, "", 3)),
+    max    = as.numeric(vapply(feat, `[`, "", 4)),
+    stringsAsFactors = FALSE)
+  list(features = features, const = const,
+       vars = unique(c(features$var, stats::na.omit(features$var2))),
+       categorical = unique(features$var[features$kind == "categorical"]))
+}
+
+# the prediction of a maxent.jar model at the rows of `data`, from its features: the sum of
+# coefficient times scaled feature, then the raw, logistic or cloglog transform. values are not
+# clamped: the curves stay inside the range the model was trained on, where clamping does nothing.
+maxent_predict <- function(model, data, type = c("cloglog", "logistic", "raw")) {
+  type <- match.arg(type)
+  f    <- model$features
+  num  <- function(v) {
+    col <- data[[v]]
+    if (is.null(col)) stop("the data have no column for the predictor ", v, call. = FALSE)
+    if (is.factor(col)) as.numeric(as.character(col)) else as.numeric(col)
+  }
+  lp <- numeric(nrow(data))
+  for (k in which(f$lambda != 0)) {
+    x     <- num(f$var[k])
+    range <- f$max[k] - f$min[k]
+    value <- switch(f$kind[k],
+      linear        = (x - f$min[k]) / range,
+      quadratic     = (x^2 - f$min[k]) / range,
+      product       = (x * num(f$var2[k]) - f$min[k]) / range,
+      threshold     = as.numeric(x > f$level[k]),
+      categorical   = as.numeric(x == f$level[k]),
+      hinge         = ifelse(x > f$min[k], (x - f$min[k]) / range, 0),
+      reverse_hinge = ifelse(x < f$max[k], (f$max[k] - x) / range, 0))
+    lp <- lp + f$lambda[k] * value
+  }
+  raw <- exp(lp - model$const[["linearPredictorNormalizer"]]) / model$const[["densityNormalizer"]]
+  e   <- exp(model$const[["entropy"]])
+  switch(type, raw = raw, logistic = e * raw / (1 + e * raw), cloglog = 1 - exp(-e * raw))
+}
+
+# diagnostics of a maxent.jar model object (dismo::maxent or predicts::MaxEnt): the slots
+# lambdas, presence and absence (predictor values at the presence and background points) and
+# results (the table maxent.jar reports) are all that is read
+maxent_jar_diagnostics <- function(x, path = NULL, type = "cloglog", n_points = 50, ...) {
+  slot_of <- function(name) tryCatch(methods::slot(x, name), error = function(e) NULL)
+  lambdas <- slot_of("lambdas")
+  if (!is.character(lambdas) || !length(lambdas)) {
+    stop("the MaxEnt model holds no lambdas: its response curves cannot be computed.", call. = FALSE)
+  }
+  model <- maxent_lambdas(lambdas)
+  pres  <- as.data.frame(slot_of("presence") %||% data.frame())
+  bg    <- as.data.frame(slot_of("absence") %||% data.frame())
+  vars  <- model$vars
+  if (!nrow(pres) || !all(vars %in% names(pres))) {
+    stop("the MaxEnt model does not hold the predictor values at its presence points (slot `presence`): ",
+         "its response curves cannot be computed.", call. = FALSE)
+  }
+  values <- function(v) {
+    col <- c(as.character(pres[[v]]), if (v %in% names(bg)) as.character(bg[[v]]))
+    suppressWarnings(as.numeric(col))
+  }
+  cats   <- intersect(vars, model$categorical)
+  levels <- lapply(stats::setNames(cats, cats), function(v) as.character(sort(unique(stats::na.omit(values(v))))))
+  ref    <- as.data.frame(lapply(stats::setNames(vars, vars), function(v) {
+    at <- suppressWarnings(as.numeric(as.character(pres[[v]])))
+    if (v %in% cats) factor(names(which.max(table(at))), levels = levels[[v]]) else mean(at, na.rm = TRUE)
+  }), check.names = FALSE, stringsAsFactors = FALSE)
+  ranges <- lapply(stats::setNames(vars, vars), function(v) if (v %in% cats) c(NA, NA) else range(values(v), na.rm = TRUE))
+  curves <- marginal_curves(function(d) maxent_predict(model, d, type), ref, ranges, levels = levels, n = n_points)
+
+  res  <- slot_of("results")
+  stat <- function(row) {
+    if (is.null(res) || !row %in% rownames(res)) return(NA_real_)
+    suppressWarnings(as.numeric(res[row, 1]))
+  }
+  importance <- NULL
+  for (suffix in c(".permutation.importance", ".contribution")) {
+    v <- vapply(vars, function(p) stat(paste0(p, suffix)), numeric(1))
+    if (all(!is.na(v))) {
+      importance <- data.frame(predictor = vars, value = unname(v),
+                               metric = if (suffix == ".contribution") "contribution" else "permutation", stringsAsFactors = FALSE)
+      break
+    }
+  }
+  metrics <- compact(list(
+    if (!is.na(stat("Training.AUC"))) sdm_metric("auc", stat("Training.AUC"), "train"),
+    if (!is.na(stat("Test.AUC"))) sdm_metric("auc", stat("Test.AUC"), "test")))
+  sdm_diagnostics(curves, importance, if (length(metrics)) list(metrics = metrics), path = path, ...)
+}
+
 #' @rdname sdm_diagnostics_from
-#' @param model for `ENMevaluation`: which model, as a value of `tune.args` or a row number of
-#'   the results table; default the one with the lowest AICc, else the first
+#' @export
+sdm_diagnostics_from.MaxEnt <- function(x, path = NULL, type = c("cloglog", "logistic", "raw"), n_points = 50, ...) {
+  maxent_jar_diagnostics(x, path = path, type = match.arg(type), n_points = n_points, ...)
+}
+
+#' @rdname sdm_diagnostics_from
+#' @export
+sdm_diagnostics_from.MaxEnt_model <- function(x, path = NULL, type = c("cloglog", "logistic", "raw"), n_points = 50, ...) {
+  maxent_jar_diagnostics(x, path = path, type = match.arg(type), n_points = n_points, ...)
+}
+
+#' @rdname sdm_diagnostics_from
+#' @param model for `ENMevaluation`: which model, as a value of `tune.args` (or, without that
+#'   column, a name of the model list) or a row number of the results table; default the one
+#'   with the lowest AICc, else the first
 #' @export
 sdm_diagnostics_from.ENMevaluation <- function(x, path = NULL, model = NULL, n_points = 50, ...) {
   res <- x@results
   stopifnot("the ENMevaluation object has no results" = is.data.frame(res) && nrow(res) > 0)
+  # the name of each row's model: its tuning arguments; an algorithm without any (bioclim) has
+  # no such column, and its models go by the names of the model list, else by row number
+  by_row <- length(x@models) == nrow(res)
+  tune   <- if (!is.null(res$tune.args)) {
+    as.character(res$tune.args)
+  } else if (by_row && !is.null(names(x@models)) && all(nzchar(names(x@models)))) {
+    names(x@models)
+  } else {
+    as.character(seq_len(nrow(res)))
+  }
   i <- if (is.null(model)) {
     if ("delta.AICc" %in% names(res) && any(!is.na(res$delta.AICc))) which.min(res$delta.AICc) else 1L
   } else if (is.numeric(model)) {
     as.integer(model)
   } else {
-    match(as.character(model), as.character(res$tune.args))
+    match(as.character(model), tune)
   }
-  if (is.na(i) || i < 1 || i > nrow(res)) stop("no such model in the ENMevaluation results: ", model, call. = FALSE)
-  name <- as.character(res$tune.args[i])
+  if (length(i) != 1 || is.na(i) || i < 1 || i > nrow(res)) {
+    stop("no such model in the ENMevaluation results: ", model, " (models: ", paste(tune, collapse = ", "), ")", call. = FALSE)
+  }
+  name <- tune[i]
+  # a list of the object by the model's name, else by its row
+  pick <- function(l) {
+    if (!is.list(l) || !length(l)) return(NULL)
+    if (name %in% names(l)) l[[name]] else if (length(l) == nrow(res)) l[[i]]
+  }
 
   metric_map <- list(auc.train = c("auc", "train"), auc.val.avg = c("auc", "cv"),
                      cbi.train = c("boyce", "train"), cbi.val.avg = c("boyce", "cv"))
@@ -400,7 +559,7 @@ sdm_diagnostics_from.ENMevaluation <- function(x, path = NULL, model = NULL, n_p
     if (!is.na(v)) sdm_metric(metric_map[[col]][1], v, metric_map[[col]][2])
   }))
 
-  imp <- tryCatch(x@variable.importance[[name]], error = function(e) NULL)
+  imp <- tryCatch(pick(x@variable.importance), error = function(e) NULL)
   importance <- NULL
   if (is.data.frame(imp) && nrow(imp)) {
     col    <- intersect(c("permutation.importance", "percent.contribution"), names(imp))[1]
@@ -409,9 +568,9 @@ sdm_diagnostics_from.ENMevaluation <- function(x, path = NULL, model = NULL, n_p
   }
 
   curves <- NULL
-  fit    <- tryCatch(x@models[[name]], error = function(e) NULL)
-  if (inherits(fit, "maxnet")) {
-    inner  <- sdm_diagnostics_from(fit, n_points = n_points)
+  fit    <- tryCatch(pick(x@models), error = function(e) NULL)
+  if (inherits(fit, c("maxnet", "MaxEnt", "MaxEnt_model"))) {
+    inner  <- tryCatch(sdm_diagnostics_from(fit, n_points = n_points), error = function(e) NULL)
     curves <- inner$response_curves
   }
   sdm_diagnostics(curves, importance, if (length(metrics)) list(metrics = metrics), path = path,

@@ -56,9 +56,116 @@ test_that("the schema follows the identifier in stac_extensions, or the argument
   expect_equal(sdm_validate(old, schema = "sdm-1.1.0")$errors$pointer, "/stac_extensions")
   old$stac_extensions <- list(sdm_extension())
   expect_true(sdm_validate(old)$ok)
+})
+
+# the third verdict ----
+test_that("a document that does not use the extension is not applicable: no verdict, no errors", {
+  plain <- list(type = "Feature", stac_version = "1.1.0", id = "scene", geometry = NULL,
+                properties = list(datetime = "2019-01-01T00:00:00Z", title = "Not an SDM surface"),
+                links = list(), assets = list(data = list(href = "https://example.org/scene.tif", roles = "data")),
+                stac_extensions = list("https://stac-extensions.github.io/projection/v2.0.0/schema.json"))
+  v <- sdm_validate(plain)
+  expect_identical(v$ok, NA)
+  expect_false(v$applicable)
+  expect_identical(v$level, "not_applicable")
+  expect_true(is.na(v$schema))
+  expect_equal(nrow(v$errors), 0)
+  expect_equal(rules(v), "not-applicable")
+  expect_equal(nrow(sdm_validate(plain, advice = FALSE)$advice), 0)
+  # nothing is probed for such a document at the conformant level either
+  expect_identical(sdm_validate(plain, level = "conformant")$level, "not_applicable")
+  # a Collection without the extension (a version node of a catalog), and a Catalog
+  node <- list(type = "Collection", stac_version = "1.0.0", id = "v7", description = "Version node", license = "CC-BY-4.0",
+               extent = list(spatial = list(bbox = list(c(-180, -90, 180, 90))), temporal = list(interval = list(list(NULL, NULL)))),
+               links = list())
+  expect_false(sdm_validate(node)$applicable)
   cat <- sdm_validate(sdm_catalog("node", "A node"))
-  expect_true(cat$ok)
+  expect_identical(cat$ok, NA)
+  expect_false(cat$applicable)
   expect_equal(rules(cat), "catalog-no-fields")
+  # every other result says it applies
+  expect_true(sdm_validate(fx_item())$applicable)
+  expect_match(paste(cli::cli_fmt(print(v)), collapse = " "), "not applicable")
+})
+
+test_that("an sdm: field anywhere without the identifier is still invalid at /stac_extensions", {
+  plain <- list(type = "Feature", stac_version = "1.1.0", id = "scene", geometry = NULL,
+                properties = list(datetime = "2019-01-01T00:00:00Z"), links = list(),
+                assets = list(data = list(href = "https://example.org/scene.tif", roles = "data")))
+  at <- list(
+    properties = function(d) { d$properties[["sdm:method"]] <- "gam"; d },
+    asset      = function(d) { d$assets$data[["sdm:uncertainty_type"]] <- "se"; d },
+    nested     = function(d) { d$properties$custom <- list(inner = list(`sdm:taxon` = list(scientific_name = "Gadus morhua"))); d })
+  for (where in names(at)) {
+    v <- sdm_validate(at[[where]](plain))
+    expect_true(v$applicable, info = where)
+    expect_identical(v$ok, FALSE, info = where)
+    expect_identical(v$errors$pointer, "/stac_extensions", info = where)
+    expect_identical(v$errors$rule, "identifier", info = where)
+  }
+  # and so is an identifier of an unknown version on a document without fields
+  plain$stac_extensions <- list("https://oceanmetrics.io/stac-sdm/v9.9.9/schema.json")
+  expect_identical(sdm_validate(plain)$errors$pointer, "/stac_extensions")
+  # an explicit schema judges any document
+  plain$stac_extensions <- NULL
+  v <- sdm_validate(plain, schema = "sdm-1.1.0")
+  expect_true(v$applicable)
+  expect_false(v$ok)
+})
+
+test_that("a directory that mixes SDM documents with others is judged by the SDM documents", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  cat_dir <- fx_catalog(fx_dir())
+  sdm_write(list(type = "Collection", stac_version = "1.1.0", id = "other", description = "Not SDM", license = "CC0-1.0",
+                 extent = list(spatial = list(bbox = list(c(-180, -90, 180, 90))), temporal = list(interval = list(list(NULL, NULL)))),
+                 links = list()), file.path(cat_dir, "other", "collection.json"))
+  v <- sdm_validate(cat_dir, level = "conformant", rashid = "never")
+  expect_true(v$ok)
+  expect_true(v$applicable)
+  expect_equal(v$level, "conformant")
+  expect_true("other/collection.json" %in% v$files)
+  # nothing of the extension in it at all
+  only <- fx_dir()
+  sdm_write(sdm_catalog("node", "A node"), file.path(only, "catalog.json"))
+  v <- sdm_validate(only)
+  expect_identical(v$ok, NA)
+  expect_false(v$applicable)
+  expect_identical(v$level, "not_applicable")
+})
+
+# json text ----
+test_that("a JSON string is validated as the text it is, not as R would write it again", {
+  item <- fx_item(props = sdm_props("probability", "gam", "x", value_range = c(0, 1), predictors = "depth"))
+  good <- sdm_to_json(item)
+  expect_true(sdm_validate(good)$ok)
+  expect_true(sdm_validate(jsonlite::toJSON(jsonlite::fromJSON(good, simplifyVector = FALSE), auto_unbox = TRUE))$ok)
+  # an array the text has as a scalar: read into R and written again it would be an array
+  bad <- sub('"sdm:predictors": \\[\\s*"depth"\\s*\\]', '"sdm:predictors": "depth"', good)
+  expect_false(identical(bad, good))
+  v <- sdm_validate(bad)
+  expect_false(v$ok)
+  expect_equal(v$errors$pointer, "/properties/sdm:predictors")
+  # the same document as an r list is judged in the form sdm_to_json() writes: an array again
+  expect_true(sdm_validate(jsonlite::fromJSON(bad, simplifyVector = TRUE, simplifyDataFrame = FALSE, simplifyMatrix = FALSE))$ok)
+  # the same text from a file gives the same verdict
+  f <- file.path(fx_dir(), "bad.json")
+  writeLines(bad, f)
+  expect_equal(sdm_validate(f)$errors$pointer, "/properties/sdm:predictors")
+})
+
+test_that("regression: a long JSON string is never tried as a path", {
+  item <- fx_item(description = strrep("A long description of the surface. ", 400))
+  json <- sdm_to_json(item)
+  expect_gt(nchar(json), 10000)
+  expect_no_warning(v <- sdm_validate(json))
+  expect_true(v$ok)
+  expect_no_warning(sdm_validate(paste0("\n  ", json)))
+  expect_no_warning(sdm_read(json))
+  expect_true(stacsdm4r:::is_json_text(" {\"a\": 1}"))
+  expect_true(stacsdm4r:::is_json_text(jsonlite::toJSON(list(a = 1))))
+  expect_false(stacsdm4r:::is_json_text("catalog/collection.json"))
+  expect_false(stacsdm4r:::is_json_text("https://example.org/item.json"))
 })
 
 # advice: one fixture per rule ----
@@ -389,46 +496,157 @@ test_that("conformant: base_url probes the address local files will be served fr
 })
 
 # rashid ----
-test_that("rashid findings are mapped: rule id, pointer and hint kept, Portolan-only rules dropped", {
-  report <- list(passed = FALSE, findings = list(
-    list(rule_id = "PTL-FIL-001", severity = "error", message = "directory is missing required file AGENTS.md", path = "catalog.json"),
+
+# a stand-in for the rashid executable: answers --version, and otherwise prints `stdout` and
+# exits with `status`
+fake_rashid <- function(version = "0.5.1", stdout = "not json", status = 0, env = parent.frame()) {
+  dir  <- fx_dir(env)
+  exe  <- file.path(dir, "rashid")
+  body <- file.path(dir, "stdout.txt")
+  writeLines(stdout, body)
+  writeLines(c("#!/bin/sh",
+               sprintf('if [ "$1" = "--version" ]; then echo "rashid, version %s"; exit 0; fi', version),
+               sprintf('echo "$@" > "%s"', file.path(dir, "args.txt")),
+               sprintf('cat "%s"', body),
+               sprintf("exit %d", status)), exe)
+  Sys.chmod(exe, "755")
+  exe
+}
+
+# a report in the shape rashid 0.5.1 writes (report_version 1.0.0)
+rashid_report <- function(findings) {
+  list(report_version = "1.0.0", validator = list(name = "rashid", version = "0.5.1"),
+       passed = !any(vapply(findings, function(f) f$severity == "error", logical(1))), findings = findings)
+}
+
+test_that("rashid findings are mapped: rule id, pointer and hint kept, its own severity decides", {
+  report <- rashid_report(list(
+    list(rule_id = "PTL-FIL-001", severity = "error", message = "directory is missing required file AGENTS.md", path = "catalog.json",
+         object_id = NULL, json_pointer = NULL, fix_hint = NULL, expected = NULL, actual = NULL),
     list(rule_id = "PTL-TTL-001", severity = "error", message = "missing or empty 'title'", path = "catalog.json", json_pointer = "/title"),
+    list(rule_id = "PTL-CNF-004", severity = "warning", message = "no portolan identifier", path = "catalog.json"),
     list(rule_id = "PTL-DAT-001", severity = "error", message = "asset 'data' checksum mismatch", path = "example/items/a.json",
          json_pointer = "/assets/data/file:checksum", fix_hint = "recompute the multihash", expected = "1220aa", actual = "1220bb"),
     list(rule_id = "PTL-DAT-010", severity = "error", message = "band(s) [1] lack the embedded valid-percent statistic", path = "example/items/a.json", json_pointer = "/assets/data"),
-    list(rule_id = "PTL-LIV-003", severity = "warning", message = "no Access-Control-Allow-Origin", path = "example/items/a.json", json_pointer = "/assets/data/href"),
+    list(rule_id = "PTL-DAT-020", severity = "warning", message = "3 of 3 table:columns entries carry no description", path = "example/items/b.json", json_pointer = "/assets/data"),
+    list(rule_id = "PTL-LIV-003", severity = "error", message = "no Access-Control-Allow-Origin", path = "example/items/a.json", json_pointer = "/assets/data/href"),
+    list(rule_id = "PTL-LIV-007", severity = "warning", message = "the root self link names another base", path = "catalog.json", json_pointer = "/links/0/href"),
+    list(rule_id = "PTL-EXT-001", severity = "error", message = "'proj:shape' is too short", path = "example/items/a.json", json_pointer = "/properties/proj:shape",
+         expected = list(minItems = 2), actual = list(1)),
+    list(rule_id = "PTL-EXT-002", severity = "info", message = "https://oceanmetrics.io/stac-sdm/v1.1.0/schema.json is not pinned by the Portolan extension registry; 2 object(s) declaring it were not validated against it", path = "."),
+    list(rule_id = "PTL-GEN-001", severity = "error", message = "not JSON", path = "example/broken.json"),
+    list(rule_id = "PTL-ZAR-001", severity = "warning", message = "the store could not be read", path = "example/items/c.json", json_pointer = "/assets/zarr"),
     list(rule_id = "PTL-STR-001", severity = "error", message = "'links' is a required property", path = "example/collection.json", json_pointer = "")))
   m <- stacsdm4r:::map_rashid(report)
   expect_named(m$errors, c("pointer", "message", "rule", "hint", "file"))
-  expect_equal(m$errors$rule, c("PTL-DAT-001", "PTL-STR-001"))
-  expect_equal(m$errors$pointer, c("/assets/data/file:checksum", ""))
-  expect_equal(m$errors$hint, c("recompute the multihash", NA))
-  expect_equal(m$errors$file, c("example/items/a.json", "example/collection.json"))
+  expect_named(m$advice, c("pointer", "message", "rule", "hint", "file"))
+  # every finding rashid calls an error is one, in each kept family: no hand-picked list
+  expect_equal(m$errors$rule, c("PTL-DAT-001", "PTL-DAT-010", "PTL-LIV-003", "PTL-EXT-001", "PTL-GEN-001", "PTL-STR-001"))
+  expect_equal(m$errors$pointer, c("/assets/data/file:checksum", "/assets/data", "/assets/data/href", "/properties/proj:shape", "", ""))
+  expect_equal(m$errors$hint, c("recompute the multihash", NA, NA, NA, NA, NA))
+  expect_equal(m$errors$file[c(1, 6)], c("example/items/a.json", "example/collection.json"))
   expect_match(m$errors$message[1], "checksum mismatch (expected 1220aa; actual 1220bb)", fixed = TRUE)
-  # findings of rashid that go beyond the level are advice
-  expect_equal(m$advice$rule, c("PTL-DAT-010", "PTL-LIV-003"))
-  expect_equal(nrow(stacsdm4r:::map_rashid(list(findings = list()))$errors), 0)
+  expect_match(m$errors$message[4], 'expected {"minItems":2}; actual [1]', fixed = TRUE)
+  # warnings and infos are advice
+  expect_equal(m$advice$rule, c("PTL-DAT-020", "PTL-LIV-007", "PTL-EXT-002", "PTL-ZAR-001"))
+  # the catalog-wide finding has no file, and the sdm extension is said to be checked here
+  expect_equal(m$advice$file[3], "")
+  expect_match(m$advice$hint[3], "checks the SDM extension against its bundled schema", fixed = TRUE)
+  # portolan's metadata pass is left out whatever its severity
+  expect_false(any(grepl("PTL-(FIL|TTL|CNF)-", c(m$errors$rule, m$advice$rule))))
+  expect_equal(nrow(stacsdm4r:::map_rashid(rashid_report(list()))$errors), 0)
+  expect_equal(nrow(stacsdm4r:::map_rashid(rashid_report(list()))$advice), 0)
+})
+
+test_that("rashid's metadata families are recognised as Portolan's own", {
+  own <- c("PTL-FIL-001", "PTL-CNF-001", "PTL-TTL-001", "PTL-COL-002", "PTL-PRV-001", "PTL-VIZ-001", "PTL-AST-010",
+           "PTL-LNK-001", "PTL-LIC-001", "PTL-MIR-001", "PTL-BBX-001", "PTL-SCH-001", NA)
+  expect_true(all(vapply(own, stacsdm4r:::rashid_portolan_only, logical(1))))
+  kept <- c("PTL-GEN-000", "PTL-STR-001", "PTL-EXT-001", "PTL-DAT-009", "PTL-ZAR-004", "PTL-LIV-006")
+  expect_false(any(vapply(kept, stacsdm4r:::rashid_portolan_only, logical(1))))
+})
+
+test_that("the report of a rashid run is read whether it passed (exit 0) or found errors (exit 1)", {
+  skip_on_os("windows")
+  report <- rashid_report(list(list(rule_id = "PTL-DAT-002", severity = "error", message = "size differs", path = "example/items/a.json",
+                                    json_pointer = "/assets/data/file:size", expected = 10, actual = 12)))
+  json <- as.character(jsonlite::toJSON(report, auto_unbox = TRUE, null = "null"))
+  exe  <- fake_rashid(stdout = json, status = 1)
+  r    <- stacsdm4r:::rashid_findings(tempdir(), exe = exe)
+  expect_equal(r$errors$rule, "PTL-DAT-002")
+  expect_match(r$errors$message, "(expected 10; actual 12)", fixed = TRUE)
+  # the passes asked for: every finding, no profile schema, no live probing without a base url
+  args <- readLines(file.path(dirname(exe), "args.txt"))
+  expect_match(args, "^check --json --all --no-schema --no-live ")
+  r <- stacsdm4r:::rashid_findings(tempdir(), live_base_url = "https://example.org/stac", exe = exe)
+  args <- readLines(file.path(dirname(exe), "args.txt"))
+  expect_match(args, "^check --json --all --no-schema --live --live-base-url https://example.org/stac ")
+  ok <- fake_rashid(stdout = as.character(jsonlite::toJSON(rashid_report(list()), auto_unbox = TRUE)), status = 0)
+  r  <- stacsdm4r:::rashid_findings(tempdir(), exe = ok)
+  expect_equal(nrow(r$errors) + nrow(r$advice), 0)
 })
 
 test_that("an unreadable rashid report is said, not failed", {
-  fake <- file.path(fx_dir(), "rashid")
-  writeLines(c("#!/bin/sh", "echo 'not json'"), fake)
-  Sys.chmod(fake, "755")
-  r <- stacsdm4r:::rashid_findings(tempdir(), exe = fake)
+  skip_on_os("windows")
+  r <- stacsdm4r:::rashid_findings(tempdir(), exe = fake_rashid(stdout = "not json"))
   expect_equal(nrow(r$errors), 0)
   expect_equal(r$advice$rule, "rashid-unreadable")
+  # exit status 2 is a failed command (a usage error), whatever it printed
+  r <- stacsdm4r:::rashid_findings(tempdir(), exe = fake_rashid(stdout = '{"findings": []}', status = 2))
+  expect_equal(r$advice$rule, "rashid-unreadable")
+  expect_match(r$advice$message, "exit status 2", fixed = TRUE)
+  # a report of another major version is not guessed at
+  r <- stacsdm4r:::rashid_findings(tempdir(), exe = fake_rashid(stdout = '{"report_version": "2.0.0", "findings": []}'))
+  expect_equal(r$advice$rule, "rashid-unreadable")
+  expect_match(r$advice$message, "report version 2.0.0", fixed = TRUE)
 })
 
-test_that("with rashid on the PATH a conformant catalog stays conformant, without Portolan's own rules", {
+test_that("a rashid older than the supported version is named and not used", {
+  skip_on_os("windows")
+  expect_identical(stacsdm4r:::RASHID_MIN_VERSION, "0.5.1")
+  old <- fake_rashid(version = "0.1.8", stdout = '{"report_version": "1.0.0", "findings": [{"rule_id": "PTL-DAT-001", "severity": "error", "message": "x", "path": "a.json"}]}', status = 1)
+  expect_equal(as.character(stacsdm4r:::rashid_version(old)), "0.1.8")
+  expect_warning(r <- stacsdm4r:::rashid_findings(tempdir(), exe = old), "rashid 0.1.8 is on the PATH", class = "sdm_rashid_version")
+  expect_equal(nrow(r$errors), 0)
+  expect_equal(r$advice$rule, "rashid-version")
+  expect_match(r$advice$message, "rashid 0.1.8 was not used: version 0.5.1 or later is needed", fixed = TRUE)
+  # nothing was run beyond --version
+  expect_false(file.exists(file.path(dirname(old), "args.txt")))
+  # the supported version and later ones are used
+  for (v in c("0.5.1", "0.6.0", "1.0.0")) {
+    expect_no_warning(r <- stacsdm4r:::rashid_findings(tempdir(), exe = fake_rashid(version = v, stdout = '{"report_version": "1.0.0", "findings": []}')))
+    expect_equal(nrow(r$advice), 0)
+  }
+  # an executable that gives no version is treated as too old
+  none <- file.path(fx_dir(), "rashid")
+  writeLines(c("#!/bin/sh", "exit 0"), none)
+  Sys.chmod(none, "755")
+  expect_true(is.na(stacsdm4r:::rashid_version(none)))
+  expect_warning(r <- stacsdm4r:::rashid_findings(tempdir(), exe = none), class = "sdm_rashid_version")
+  expect_equal(r$advice$rule, "rashid-version")
+})
+
+# the real validator, when it is installed in a supported version
+skip_if_no_rashid <- function() {
+  exe <- Sys.which("rashid")
+  skip_if(!nzchar(exe), "rashid is not installed")
+  ver <- stacsdm4r:::rashid_version(exe)
+  skip_if(is.na(ver) || ver < stacsdm4r:::RASHID_MIN_VERSION, "rashid is older than the supported version")
+}
+
+test_that("with rashid on the PATH a catalog the package wrote is conformant, without Portolan's own rules", {
   skip_if_not_installed("terra")
   skip_if_not_installed("arrow")
-  skip_if(!nzchar(Sys.which("rashid")), "rashid is not installed")
+  skip_if_not_installed("sf")
+  skip_if_no_rashid()
   cat_dir <- fx_catalog(fx_dir())
   v <- sdm_validate(cat_dir, level = "conformant")
+  expect_equal(nrow(v$errors), 0, info = paste(v$errors$rule, v$errors$message, collapse = "; "))
   expect_equal(v$level, "conformant")
   from_rashid <- grepl("^PTL-", v$advice$rule)
-  expect_true(all(grepl("^PTL-(STR|DAT|LIV)-", v$advice$rule[from_rashid])))
-  # rashid sees a wrong checksum too, and its finding keeps its rule id
+  expect_true(any(from_rashid))
+  expect_true(all(grepl("^PTL-(GEN|STR|EXT|DAT|ZAR|LIV)-", v$advice$rule[from_rashid])))
+  # rashid sees a wrong checksum too, and its finding keeps its rule id and pointer
   path <- file.path(cat_dir, "example/items/example-gadus_morhua.json")
   item <- sdm_read(path)
   item$assets$data[["file:checksum"]] <- paste0("1220", strrep("ab", 32))
@@ -436,4 +654,20 @@ test_that("with rashid on the PATH a conformant catalog stays conformant, withou
   v <- sdm_validate(cat_dir, level = "conformant")
   expect_equal(v$level, "valid")
   expect_true(all(c("file-checksum", "PTL-DAT-001") %in% v$errors$rule))
+  expect_match(v$errors$file[v$errors$rule == "PTL-DAT-001"], "example-gadus_morhua.json", fixed = TRUE)
+})
+
+test_that("rashid's own severity decides: a COG without embedded band statistics is an error of rashid, not of the package", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  skip_if_no_rashid()
+  # as sdm_cog() writes it without sf: minimum and maximum only
+  local_mocked_bindings(has_pkg = function(pkg) !identical(pkg, "sf"))
+  cat_dir <- fx_catalog(fx_dir())
+  own <- sdm_validate(cat_dir, level = "conformant", rashid = "never")
+  expect_equal(own$level, "conformant")
+  v <- sdm_validate(cat_dir, level = "conformant")
+  expect_equal(v$level, "valid")
+  expect_true(all(grepl("^PTL-DAT-", v$errors$rule)))
+  expect_true("PTL-DAT-010" %in% v$errors$rule)
 })

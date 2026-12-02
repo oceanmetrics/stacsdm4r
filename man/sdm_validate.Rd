@@ -16,13 +16,14 @@ sdm_validate(
 )
 }
 \arguments{
-\item{x}{a document as a list (e.g. from \code{\link[=sdm_item]{sdm_item()}} or \code{\link[=sdm_read]{sdm_read()}}), a JSON string, a path
-or a URL; or a directory holding a static catalog, of which every STAC document is validated}
+\item{x}{a document as a list (e.g. from \code{\link[=sdm_item]{sdm_item()}} or \code{\link[=sdm_read]{sdm_read()}}), a JSON string (text
+that starts with an opening brace or bracket, also of class \code{json}), a path or a URL; or a
+directory holding a static catalog, of which every STAC document is validated}
 
 \item{level}{\code{"valid"} (default) or \code{"conformant"}}
 
-\item{schema}{\code{"auto"} (default) or a key of the bundled schemas: \code{"sdm-1.1.0"}, \code{"sdm-1.0.0"},
-\code{"diagnostics-1.1.0"}}
+\item{schema}{\code{"auto"} (default) or a key of the bundled schemas, to judge the document by
+that schema whatever it names: \code{"sdm-1.1.0"}, \code{"sdm-1.0.0"}, \code{"diagnostics-1.1.0"}}
 
 \item{advice}{whether to compute advice}
 
@@ -35,35 +36,57 @@ every asset (remote ones up to \code{max_bytes})}
 \item{max_bytes}{largest remote asset to download for its checksum}
 
 \item{rashid}{for a directory at \code{level = "conformant"}: \code{"auto"} (default) also runs \code{rashid}
-when it is on the \code{PATH}, \code{"never"} skips it}
+(0.5.1 or later) when it is on the \code{PATH}, \code{"never"} skips it}
 }
 \value{
-a list of class \code{sdm_validation} with \code{ok} (the verdict at the level asked for),
-\code{level} (the level reached: \code{"invalid"}, \code{"valid"} or \code{"conformant"}), \code{kind}, \code{schema},
-\code{errors} and \code{advice} (data frames with \code{pointer}, \code{message}, \code{rule}, \code{hint}; for a directory
-also \code{file})
+a list of class \code{sdm_validation} with \code{ok} (the verdict at the level asked for:
+\code{TRUE}, \code{FALSE}, or \code{NA} when the extension does not apply), \code{applicable} (\code{FALSE} for the
+third verdict, else \code{TRUE}), \code{level} (the level reached: \code{"invalid"}, \code{"valid"},
+\code{"conformant"} or \code{"not_applicable"}), \code{kind}, \code{schema}, \code{errors} and \code{advice} (data frames
+with \code{pointer}, \code{message}, \code{rule}, \code{hint}; for a directory also \code{file})
 }
 \description{
 Works offline with the JSON Schemas bundled from the specification. The schema is chosen from
-the identifier the document lists in \code{stac_extensions} (1.1.0, or 1.0.0 at either of its two
-addresses); a JSON object that is
-not a STAC document is treated as a diagnostics bundle, which is also checked for the rule
-JSON Schema cannot express (the arrays of one curve have equal length).
+the identifier the document lists in \code{stac_extensions}: that of 1.1.0 or that of 1.0.0 (see
+\code{\link[=sdm_extension]{sdm_extension()}}). An Item or Collection that names neither is invalid at \verb{/stac_extensions}
+and is not checked against another version, whether it names an unknown version of the
+extension (for example an unreleased one, or the address
+\verb{https://oceanmetrics.io/stac-sdm/v1.0.0/schema.json}, which is a download location of the
+1.0.0 schema and not an identifier) or none at all. A JSON object that is not a STAC document
+is treated as a diagnostics bundle, which is also checked for the rule JSON Schema cannot
+express (the arrays of one curve have equal length).
 }
 \details{
+Three verdicts. Besides valid and invalid there is \emph{not applicable}: a Catalog, and an Item or
+a Collection that neither names the extension in \code{stac_extensions} nor carries a field with
+the \verb{sdm:} prefix anywhere, is not a document of the extension. It is returned with
+\code{applicable = FALSE}, \code{ok = NA}, level \code{"not_applicable"} and no errors, so that a catalog
+that mixes SDM documents with others can be validated as a whole. Test \code{applicable} (or
+\code{isTRUE(ok)} / \code{isFALSE(ok)}) before using \code{ok} in an \code{if}. Fields with the \verb{sdm:} prefix
+\emph{without} an identifier are a different case: that document is invalid at \verb{/stac_extensions}.
+With an explicit \code{schema} every document is judged by that schema.
+
+A JSON string or a file is validated as the text it is: it is parsed for the checks, never
+written again from R, so what is judged is what is published. A list from R is judged in the
+form \code{\link[=sdm_to_json]{sdm_to_json()}} writes, which makes arrays of the keys STAC defines as arrays.
+
 Two levels:
 \itemize{
 \item \code{"valid"}: the document passes the schema (and the reader checks).
 \item \code{"conformant"}: it is valid, and every asset is where the document says: a local file
 exists, a remote one answers an HTTP range request; a Cloud-Optimized GeoTIFF, a Parquet
 file or a PMTiles archive has the layout its media type promises; \code{file:checksum} and
-\code{file:size} match the bytes. A directory holding a static catalog is checked file by file,
-and by Portolan's \code{rashid} validator as well when that program is on the \code{PATH}: its
-findings on STAC structure, checksum, size, format, COG validity and range requests count
-as errors, its other findings on the data and the host as advice, and the rules of
-Portolan's own metadata profile are left out. The rule id (\code{PTL-...}), JSON pointer and fix
-hint of each finding are kept.
+\code{file:size} match the bytes. A directory holding a static catalog is checked file by file.
 }
+
+When Portolan's \code{rashid} validator is on the \code{PATH}, a directory at level \code{"conformant"} is
+also checked by it (\verb{rashid check --json}; version 0.5.1 or later, an older one is reported
+and not used). \code{rashid}'s own severity decides: a finding it calls an error is an error here,
+a warning or an info is advice, and the rule id (\code{PTL-...}), JSON pointer and fix hint are
+kept. Its structural, extension and data passes run, and with \code{base_url} its live pass
+against that server (range requests, CORS, link targets). Findings of its metadata pass,
+which enforces Portolan's own profile (\code{AGENTS.md}, titles, thumbnails, providers), are left
+out: only the rule families GEN, STR, EXT, DAT, ZAR and LIV are kept.
 
 Advice never changes the verdict. It lists recommended things that are missing: diagnostics
 (response curves, variable importance, an evaluation curve), the partition of each metric,

@@ -15,7 +15,8 @@ sdm_publish(
   note = NULL,
   harvest = NULL,
   validate = TRUE,
-  dry_run = FALSE
+  dry_run = FALSE,
+  tries = 3
 )
 }
 \arguments{
@@ -43,11 +44,21 @@ sdm_publish(
 \item{validate}{whether to validate the catalog first}
 
 \item{dry_run}{do everything except writing to the target: returns what would be sent}
+
+\item{tries}{for \code{"hosted"}: how many times a request is sent while another publish or removal
+of the same account is in progress. The server takes one at a time for an account and
+answers the others HTTP 409 \code{publish_in_progress}; the request is sent again after the
+wait the server names (\code{Retry-After}), or a growing one, and after \code{tries} attempts the
+call stops with an error of class \code{sdm_api_publish_in_progress}. Default 3.}
 }
 \value{
 list of class \code{sdm_published} with \code{target}, \code{kind} (\code{"static"}, \code{"api"} or
 \code{"hosted"}), \code{items} (data frame with \code{collection}, \code{id}, \code{bytes}, \code{href}), and for
-\code{"hosted"} the \code{responses} of the server and the \code{quota} check
+\code{"hosted"} the \code{user}, the \code{responses} of the server (a list named by Item id), with
+\code{review = TRUE} the answers to the review submissions in \code{review} (named the same way), and
+the \code{quota} check. When the quota check fails nothing is sent and the error, of class
+\code{sdm_quota_exceeded}, carries the check in \code{quota} and, when the server names one, the
+address for more room in \code{upgrade_url}.
 }
 \description{
 One function for three kinds of target:

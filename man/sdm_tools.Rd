@@ -12,7 +12,8 @@ data frame with \code{tool}, \code{available}, \code{detail} (version or path) a
 \description{
 Checks at run time what is available: the GDAL COG driver (through \code{terra}), \code{tippecanoe} or
 the \code{freestiler} package for PMTiles, \code{arrow} and \code{sf} for Parquet and GeoParquet, and
-Portolan's \code{rashid} validator.
+Portolan's \code{rashid} validator (version 0.5.1 or later; an older one is listed as not
+available, with its version).
 }
 \examples{
 sdm_tools()

@@ -4,7 +4,7 @@
 \alias{sdm_unpublish}
 \title{Remove a published Item}
 \usage{
-sdm_unpublish(user, collection, item, token = NULL, api = NULL)
+sdm_unpublish(user, collection, item, token = NULL, api = NULL, tries = 3)
 }
 \arguments{
 \item{user, collection, item}{the account, Collection id and Item id. The server takes
@@ -16,6 +16,12 @@ never written to disk or printed.}
 
 \item{api}{base URL of the API; default the environment variable \code{STACSDM_API}, then
 \verb{https://publish.oceanmetrics.io/v1}}
+
+\item{tries}{for \code{"hosted"}: how many times a request is sent while another publish or removal
+of the same account is in progress. The server takes one at a time for an account and
+answers the others HTTP 409 \code{publish_in_progress}; the request is sent again after the
+wait the server names (\code{Retry-After}), or a growing one, and after \code{tries} attempts the
+call stops with an error of class \code{sdm_api_publish_in_progress}. Default 3.}
 }
 \value{
 the response body as a list, invisibly

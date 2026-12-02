@@ -29,6 +29,7 @@
 #' @importFrom httr2 resp_body_json resp_body_raw resp_body_string resp_header resp_status
 #' @importFrom jsonlite fromJSON toJSON write_json
 #' @importFrom jsonvalidate json_validator
+#' @importFrom methods slot
 #' @importFrom tools file_path_sans_ext
 #' @importFrom stats median na.omit predict sd setNames
 #' @importFrom utils packageVersion read.csv write.csv

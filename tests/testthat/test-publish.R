@@ -28,6 +28,7 @@ hosted_handler <- function(me = ME, put = NULL) {
   function(req) {
     path <- sub("^https://[^/]+/v1", "", req$url)
     if (path == "/me") return(json(me))
+    if (path == "/plans") return(json(list(billing = "example", upgrade_url = "https://example.org/plans", plans = list())))
     if (startsWith(path, "/collections/")) {
       if (!is.null(put)) return(put(req))
       id <- basename(path)
@@ -35,7 +36,8 @@ hosted_handler <- function(me = ME, put = NULL) {
                        links = list(item = paste0("https://stac.example.org", path), collection = "https://stac.example.org/c",
                                     atlas = "https://atlas.example.org/x", assets = list(data = "https://files.example.org/x.tif"))), 200L))
     }
-    if (startsWith(path, "/review/") || startsWith(path, "/harvest/")) return(json(list(status = "accepted"), 202L))
+    if (startsWith(path, "/review/")) return(json(list(status = "submitted", item_id = basename(path), review_status = "pending"), 202L))
+    if (startsWith(path, "/harvest/")) return(json(list(status = "accepted"), 202L))
     json(list(error = "not_found", message = "no such route"), 404L)
   }
 }
@@ -195,9 +197,14 @@ test_that("hosted: review and harvest follow the upload", {
   skip_if_not_installed("arrow")
   cat_dir <- fx_catalog(fx_dir())
   log <- mock_api(hosted_handler())
-  sdm_publish(cat_dir, "hosted", token = TOKEN, api = API, review = TRUE, note = "please check", harvest = "example-node")
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API, review = TRUE, note = "please check", harvest = "example-node")
   expect_equal(calls(log)[3:4], c("POST /v1/review/example/example/example-gadus_morhua", "POST /v1/harvest/example-node"))
   expect_equal(body_doc(log$reqs[[3]])$note, "please check")
+  # the answer to the review submission comes back, named by item id like the responses
+  expect_named(out$review, "example-gadus_morhua")
+  expect_equal(out$review[["example-gadus_morhua"]], list(status = "submitted", item_id = "example-gadus_morhua", review_status = "pending"))
+  # without review there is none
+  expect_null(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)$review)
 })
 
 test_that("hosted: the client-side quota check stops before anything is uploaded", {
@@ -211,12 +218,126 @@ test_that("hosted: the client-side quota check stops before anything is uploaded
   expect_match(conditionMessage(cond), "exceeds the quota")
   expect_match(conditionMessage(cond), "Nothing was uploaded")
   expect_false(cond$quota$ok)
-  expect_equal(calls(log), "GET /v1/me")
+  # the address for more room is a field of the condition: /me does not name it here, /plans does
+  expect_equal(cond$upgrade_url, "https://example.org/plans")
+  expect_match(conditionMessage(cond), "More room: <https://example.org/plans>", fixed = TRUE)
+  expect_equal(calls(log), c("GET /v1/me", "GET /v1/plans"))
   # the largest single item the server accepts
   small <- utils::modifyList(ME, list(max_item_bytes = 100))
   log2  <- mock_api(hosted_handler(me = small))
   expect_error(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), "larger than the 100 B", fixed = TRUE, class = "sdm_quota_exceeded")
-  expect_equal(calls(log2), "GET /v1/me")
+  expect_equal(calls(log2), c("GET /v1/me", "GET /v1/plans"))
+})
+
+test_that("hosted: the quota error takes upgrade_url from /me when it is there, and does without one", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  cat_dir <- fx_catalog(fx_dir())
+  full <- utils::modifyList(ME, list(used_bytes = 10 * 1024^2 - 10, upgrade_url = "https://example.org/account/upgrade"))
+  log  <- mock_api(hosted_handler(me = full))
+  cond <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
+  expect_s3_class(cond, "sdm_quota_exceeded")
+  expect_equal(cond$upgrade_url, "https://example.org/account/upgrade")
+  expect_equal(calls(log), "GET /v1/me")
+  # neither /me nor /plans names one (here /plans is not served at all): the error is the same, without it
+  bare <- hosted_handler(me = utils::modifyList(ME, list(used_bytes = 10 * 1024^2 - 10)))
+  log2 <- mock_api(function(req) if (grepl("/plans$", req$url)) json(list(error = "not_found", message = "no such route"), 404L) else bare(req))
+  cond <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
+  expect_s3_class(cond, "sdm_quota_exceeded")
+  expect_null(cond$upgrade_url)
+  expect_false(grepl("More room", conditionMessage(cond), fixed = TRUE))
+  expect_equal(calls(log2), c("GET /v1/me", "GET /v1/plans"))
+})
+
+# one publish at a time for an account ----
+busy <- function(retry_after = NULL) {
+  httr2::response_json(status_code = 409L, headers = if (!is.null(retry_after)) list(`Retry-After` = retry_after) else list(),
+                       body = list(error = "publish_in_progress", message = "another publish for this account is in progress"))
+}
+
+test_that("hosted: 409 publish_in_progress is waited out and the upload sent again", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  cat_dir <- fx_catalog(fx_dir())
+  waits <- numeric()
+  local_mocked_bindings(api_wait = function(seconds) waits <<- c(waits, seconds))
+  ok    <- hosted_handler()
+  n_put <- 0
+  # busy twice (the first time the server says how long to wait), then free
+  log <- mock_api(hosted_handler(put = function(req) {
+    n_put <<- n_put + 1
+    if (n_put == 1) busy("7") else if (n_put == 2) busy() else ok(req)
+  }))
+  withr::local_options(stacsdm4r.backoff = 0.5)
+  out <- suppressMessages(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API))
+  expect_equal(out$kind, "hosted")
+  expect_equal(n_put, 3)
+  expect_equal(calls(log), c("GET /v1/me", rep("PUT /v1/collections/example/example/items/example-gadus_morhua", 3)))
+  # Retry-After is honoured; without it the usual backoff applies
+  expect_equal(waits, c(7, 0.5))
+  expect_equal(out$items$href, "https://stac.example.org/collections/example/example/items/example-gadus_morhua")
+})
+
+test_that("hosted: after `tries` attempts a busy account is a classed error with a clear message", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  cat_dir <- fx_catalog(fx_dir())
+  waits <- numeric()
+  local_mocked_bindings(api_wait = function(seconds) waits <<- c(waits, seconds))
+  log  <- mock_api(hosted_handler(put = function(req) busy("2")))
+  cond <- tryCatch(suppressMessages(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)), error = function(c) c)
+  expect_s3_class(cond, "sdm_api_publish_in_progress")
+  expect_s3_class(cond, "sdm_api_error")
+  expect_equal(cond$status, 409)
+  expect_match(conditionMessage(cond), "HTTP 409 (publish_in_progress)", fixed = TRUE)
+  expect_match(conditionMessage(cond), "still in progress after 3 tries", fixed = TRUE)
+  # three tries by default, with a wait between them and none after the last
+  expect_equal(sum(grepl("^PUT ", calls(log))), 3)
+  expect_equal(waits, c(2, 2))
+  # the number of tries is an argument
+  waits <- numeric()
+  log  <- mock_api(hosted_handler(put = function(req) busy()))
+  expect_error(suppressMessages(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API, tries = 1)),
+               "still in progress after 1 try", class = "sdm_api_publish_in_progress")
+  expect_equal(sum(grepl("^PUT ", calls(log))), 1)
+  expect_length(waits, 0)
+  log  <- mock_api(hosted_handler(put = function(req) busy()))
+  expect_error(suppressMessages(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API, tries = 5)), class = "sdm_api_publish_in_progress")
+  expect_equal(sum(grepl("^PUT ", calls(log))), 5)
+  expect_error(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API, tries = 0), "is_count(tries)", fixed = TRUE)
+  # another 409 is not waited on
+  log <- mock_api(hosted_handler(put = function(req) json(list(error = "conflict", message = "the item is locked"), 409L)))
+  expect_error(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), class = "sdm_api_conflict")
+  expect_equal(sum(grepl("^PUT ", calls(log))), 1)
+})
+
+test_that("a removal waits for a publish in progress too", {
+  waits <- numeric()
+  local_mocked_bindings(api_wait = function(seconds) waits <<- c(waits, seconds))
+  n   <- 0
+  log <- mock_api(function(req) {
+    n <<- n + 1
+    if (n == 1) busy("1") else json(list(removed = TRUE))
+  })
+  out <- suppressMessages(sdm_unpublish("example", "ranges", "example-gadus_morhua", token = TOKEN, api = API))
+  expect_true(out$removed)
+  expect_equal(calls(log), rep("DELETE /v1/collections/example/ranges/items/example-gadus_morhua", 2))
+  expect_equal(waits, 1)
+  mock_api(function(req) busy())
+  expect_error(suppressMessages(sdm_unpublish("example", "ranges", "example-gadus_morhua", token = TOKEN, api = API, tries = 2)),
+               "after 2 tries", class = "sdm_api_publish_in_progress")
+})
+
+test_that("Retry-After is read as seconds or as a date, and never asks for an unbounded wait", {
+  ra <- function(value) stacsdm4r:::retry_after(busy(value))
+  expect_null(ra(NULL))
+  expect_equal(ra("3"), 3)
+  expect_equal(ra("0"), 0)
+  expect_equal(ra("100000"), 120)
+  expect_null(ra("soon"))
+  later <- format(Sys.time() + 30, "%a, %d %b %Y %H:%M:%S GMT", tz = "GMT")
+  expect_true(abs(ra(later) - 30) < 3)
+  expect_equal(ra("Mon, 01 Jan 2001 00:00:00 GMT"), 0)
 })
 
 test_that("hosted: 402 and 413 from the server are classed errors with the server's numbers", {
@@ -383,7 +504,7 @@ test_that("hosted: the pre-check counts the item document, so files that just fi
   cond  <- tryCatch(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), error = function(c) c)
   expect_s3_class(cond, "sdm_quota_exceeded")
   expect_equal(cond$quota$bytes, 1000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json")))
-  expect_equal(calls(log), "GET /v1/me")
+  expect_equal(calls(log), c("GET /v1/me", "GET /v1/plans"))
   # the check can be left to the server, which knows what a re-publish releases
   withr::local_options(stacsdm4r.quota_check = FALSE)
   log2 <- mock_api(hosted_handler(me = tight))

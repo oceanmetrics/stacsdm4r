@@ -124,6 +124,43 @@ api_perform <- function(req, what) {
   resp
 }
 
+# the server takes one publish or removal per account at a time: a second one is answered 409
+# `publish_in_progress`. such a request is sent again after a wait, `tries` times in all; the
+# wait is the server's Retry-After when it gives one, else the backoff of the other retries.
+# the last response is returned whatever it is, for api_check() to judge.
+api_perform_busy <- function(req, what, tries = 3) {
+  stopifnot(is.numeric(tries), length(tries) == 1, !is.na(tries), tries >= 1)
+  for (i in seq_len(tries)) {
+    resp <- api_perform(req, what)
+    if (!is_busy(resp) || i == tries) break
+    wait <- retry_after(resp) %||% getOption("stacsdm4r.backoff", 2^i)
+    cli::cli_alert_info("{what}: another publish of this account is in progress; trying again in {round(wait, 1)} s ({i} of {tries} tries used).")
+    api_wait(wait)
+  }
+  resp
+}
+
+is_busy <- function(resp) {
+  httr2::resp_status(resp) == 409 && identical(api_body(resp)$error, "publish_in_progress")
+}
+
+# seconds a Retry-After header asks for (a number of seconds or an http date), at most
+# RETRY_AFTER_MAX; NULL when there is none or it cannot be read
+RETRY_AFTER_MAX <- 120
+retry_after <- function(resp) {
+  value <- httr2::resp_header(resp, "Retry-After")
+  if (is.null(value) || !nzchar(value)) return(NULL)
+  secs <- suppressWarnings(as.numeric(value))
+  if (is.na(secs)) {
+    when <- suppressWarnings(as.POSIXct(strptime(value, "%a, %d %b %Y %H:%M:%S", tz = "GMT")))
+    secs <- if (is.na(when)) NA_real_ else as.numeric(difftime(when, Sys.time(), units = "secs"))
+  }
+  if (is.na(secs)) NULL else min(max(secs, 0), RETRY_AFTER_MAX)
+}
+
+# wait between tries (a function of its own so that a test can see the waits)
+api_wait <- function(seconds) Sys.sleep(seconds)
+
 api_body <- function(resp) {
   tryCatch(httr2::resp_body_json(resp, simplifyVector = FALSE), error = function(e) list())
 }
@@ -151,7 +188,7 @@ api_findings <- function(body) {
 # stop on an error status with the api's own `{error, message, ...}` body in the condition:
 # class sdm_api_<error code>, and the fields status, error, response (the parsed body) and, for
 # invalid_item, errors (data frame pointer, message). unknown fields of the body are ignored.
-api_check <- function(resp, what) {
+api_check <- function(resp, what, tries = NULL) {
   status <- httr2::resp_status(resp)
   if (status < 300) return(invisible(resp))
   body <- api_body(resp)
@@ -167,6 +204,10 @@ api_check <- function(resp, what) {
     invalid_item   = c(
       "x" = "The server rejected the Item as invalid.",
       stats::setNames(trimws(paste0(findings$pointer, ifelse(nzchar(findings$pointer), ": ", ""), findings$message)), rep("*", nrow(findings)))),
+    publish_in_progress = c(
+      "x" = sprintf("Another publish or removal of this account was still in progress%s.",
+                    if (is.null(tries)) "" else sprintf(" after %d %s", as.integer(tries), if (tries == 1) "try" else "tries")),
+      "i" = "The server takes one at a time for an account: wait for the other to finish and call again, or raise `tries`."),
     missing_token  = ,
     invalid_token  = c("x" = "The token was not accepted.", "i" = "Check the environment variable STACSDM_TOKEN."),
     character())
@@ -335,6 +376,7 @@ sdm_submit_review <- function(user, collection, item, note = NULL, token = NULL,
 #' `DELETE /collections/<user>/<collection>/items/<item>` of the hosted API.
 #'
 #' @inheritParams sdm_submit_review
+#' @inheritParams sdm_publish
 #' @return the response body as a list, invisibly
 #' @examples
 #' \dontrun{
@@ -342,13 +384,13 @@ sdm_submit_review <- function(user, collection, item, note = NULL, token = NULL,
 #' }
 #' @export
 #' @concept publish
-sdm_unpublish <- function(user, collection, item, token = NULL, api = NULL) {
-  stopifnot(is_string(user), is_string(collection), is_string(item))
+sdm_unpublish <- function(user, collection, item, token = NULL, api = NULL, tries = 3) {
+  stopifnot(is_string(user), is_string(collection), is_string(item), is_count(tries))
   check_hosted_names(user, collection, item)
   token <- resolve_token(token)
   url   <- sprintf("%s/collections/%s/%s/items/%s", resolve_api(api), user, collection, item)
-  resp  <- api_perform(api_request(url, token) |> httr2::req_method("DELETE"), "Removal")
-  api_check(resp, "Removal")
+  resp  <- api_perform_busy(api_request(url, token) |> httr2::req_method("DELETE"), "Removal", tries)
+  api_check(resp, "Removal", tries)
   invisible(api_body(resp))
 }
 
@@ -446,9 +488,18 @@ item_files <- function(it) {
 #'   ([sdm_ping_harvester()])
 #' @param validate whether to validate the catalog first
 #' @param dry_run do everything except writing to the target: returns what would be sent
+#' @param tries for `"hosted"`: how many times a request is sent while another publish or removal
+#'   of the same account is in progress. The server takes one at a time for an account and
+#'   answers the others HTTP 409 `publish_in_progress`; the request is sent again after the
+#'   wait the server names (`Retry-After`), or a growing one, and after `tries` attempts the
+#'   call stops with an error of class `sdm_api_publish_in_progress`. Default 3.
 #' @return list of class `sdm_published` with `target`, `kind` (`"static"`, `"api"` or
 #'   `"hosted"`), `items` (data frame with `collection`, `id`, `bytes`, `href`), and for
-#'   `"hosted"` the `responses` of the server and the `quota` check
+#'   `"hosted"` the `user`, the `responses` of the server (a list named by Item id), with
+#'   `review = TRUE` the answers to the review submissions in `review` (named the same way), and
+#'   the `quota` check. When the quota check fails nothing is sent and the error, of class
+#'   `sdm_quota_exceeded`, carries the check in `quota` and, when the server names one, the
+#'   address for more room in `upgrade_url`.
 #' @examples
 #' item <- sdm_item("example-gadus_morhua",
 #'   sdm_props("probability", "gam", "Example Marine Institute", taxon = "Gadus morhua"),
@@ -463,12 +514,13 @@ item_files <- function(it) {
 #' @concept publish
 sdm_publish <- function(dir, target = "hosted", base_url = NULL, collection = NULL, token = NULL,
                         api = NULL, review = FALSE, note = NULL, harvest = NULL, validate = TRUE,
-                        dry_run = FALSE) {
+                        dry_run = FALSE, tries = 3) {
   stopifnot(is_string(dir), dir.exists(dir), is_string(target), is.null(base_url) || is_url(base_url),
-            is.logical(review), length(review) == 1, is.logical(dry_run), length(dry_run) == 1)
+            is.logical(review), length(review) == 1, is.logical(dry_run), length(dry_run) == 1,
+            is_count(tries))
   if (validate) {
     v <- sdm_validate(dir, advice = FALSE)
-    if (!v$ok) {
+    if (isFALSE(v$ok)) {
       cli::cli_abort(c(
         "The catalog is not valid; nothing was published.",
         stats::setNames(paste0(v$errors$file, " ", v$errors$pointer, ": ", v$errors$message), rep("x", nrow(v$errors)))),
@@ -476,7 +528,7 @@ sdm_publish <- function(dir, target = "hosted", base_url = NULL, collection = NU
     }
   }
   if (identical(target, "hosted")) {
-    publish_hosted(dir, collection, token, api, review, note, harvest, dry_run)
+    publish_hosted(dir, collection, token, api, review, note, harvest, dry_run, tries)
   } else if (is_url(target)) {
     publish_api(dir, target, base_url, collection, token, dry_run)
   } else {
@@ -631,7 +683,7 @@ publish_api <- function(dir, target, base_url = NULL, collection = NULL, token =
 # target: the hosted publish api ----
 
 publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, review = FALSE,
-                           note = NULL, harvest = NULL, dry_run = FALSE) {
+                           note = NULL, harvest = NULL, dry_run = FALSE, tries = 3) {
   dir   <- normalizePath(dir)
   api   <- resolve_api(api)
   tree  <- catalog_tree(dir, collection)
@@ -659,15 +711,22 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
     max_item     = if (!is.null(me$max_item_bytes)) as.numeric(me$max_item_bytes),
     largest_item = max(items$bytes))
   if (!quota$ok && isTRUE(getOption("stacsdm4r.quota_check", TRUE))) {
+    # where more room is to be had: as the account says, else as the plans say
+    upgrade_url <- if (is_string(me$upgrade_url)) me$upgrade_url else if (!dry_run) {
+      tryCatch(sdm_plans(api)$upgrade_url, error = function(e) NULL)
+    }
+    if (!is_string(upgrade_url)) upgrade_url <- NULL
     cli::cli_abort(c(
       quota$message, "i" = "Nothing was uploaded.",
+      if (!is.null(upgrade_url)) c("i" = "More room: {.url {upgrade_url}}"),
       "i" = "An Item that replaces a published one is counted in full here, although the server first releases the bytes it replaces: set {.code options(stacsdm4r.quota_check = FALSE)} to leave the check to the server."),
-      class = c("sdm_quota_exceeded", "sdm_api_error"), quota = quota, call = NULL)
+      class = c("sdm_quota_exceeded", "sdm_api_error"), quota = quota, upgrade_url = upgrade_url, call = NULL)
   }
   if (dry_run) return(published("hosted", "hosted", items, dry_run = TRUE, quota = quota))
 
   user      <- me$user
   responses <- list()
+  reviews   <- list()
   for (cl in tree) {
     for (it in cl$items) {
       url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, cl$id, it$id)
@@ -680,12 +739,12 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
           curl::form_file(files[[k]], type = it$doc$assets[[k]]$type)
         }), paste0("asset:", names(files))))
       req  <- do.call(httr2::req_body_multipart, c(list(api_request(url, token) |> httr2::req_method("PUT")), parts))
-      resp <- api_perform(req, sprintf("Upload of %s", it$id))
-      api_check(resp, sprintf("Upload of %s", it$id))
+      resp <- api_perform_busy(req, sprintf("Upload of %s", it$id), tries)
+      api_check(resp, sprintf("Upload of %s", it$id), tries)
       body <- api_body(resp)
       responses[[it$id]] <- body
       items$href[items$collection == cl$id & items$id == it$id] <- body$links$item %||% NA_character_
-      if (review) sdm_submit_review(user, cl$id, it$id, note = note, token = token, api = api)
+      if (review) reviews[[it$id]] <- sdm_submit_review(user, cl$id, it$id, note = note, token = token, api = api)
     }
   }
   if (!is.null(harvest)) sdm_ping_harvester(harvest, token = token, api = api)
@@ -697,5 +756,6 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
     quota$remaining <- quota$quota - quota$used
     quota$message   <- if (unlimited) sprintf("%s used; the account has no quota.", fmt_bytes(quota$used)) else sprintf("%s used of %s.", fmt_bytes(quota$used), fmt_bytes(quota$quota))
   }
-  published("hosted", "hosted", items, dry_run = FALSE, user = user, responses = responses, quota = quota)
+  published("hosted", "hosted", items, dry_run = FALSE, user = user, responses = responses,
+            review = if (review) reviews, quota = quota)
 }

@@ -4,7 +4,7 @@
 \alias{sdm_write}
 \title{Write a STAC document or a diagnostics bundle as JSON}
 \usage{
-sdm_write(x, path, pretty = TRUE)
+sdm_write(x, path, pretty = TRUE, arrays = c("expanded", "inline"))
 }
 \arguments{
 \item{x}{a document as a nested list}
@@ -12,6 +12,9 @@ sdm_write(x, path, pretty = TRUE)
 \item{path}{file to write; folders are created}
 
 \item{pretty}{indent the output}
+
+\item{arrays}{layout of arrays of scalars, \code{"expanded"} (default) or \code{"inline"}; see
+\code{\link[=sdm_to_json]{sdm_to_json()}}}
 }
 \value{
 \code{path}, invisibly

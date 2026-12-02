@@ -59,18 +59,42 @@ json_prep <- function(x, key = "", parent = "") {
 #'
 #' @param x a document as a nested list
 #' @param pretty indent the output
+#' @param arrays layout of an array of scalars (`bbox`, `stac_extensions`, `roles`,
+#'   `sdm:value_range`, a coordinate pair, ...) in pretty output: `"expanded"` (default) writes
+#'   one element per line, `"inline"` writes the array on one line. Arrays of objects and of
+#'   arrays are laid out the same either way, and the two layouts parse to the same document.
 #' @return a JSON string
 #' @examples
-#' sdm_to_json(list(type = "Feature", stac_extensions = sdm_extension(), assets = list(
-#'   data = list(href = "https://example.org/surface.tif", roles = "data"))))
+#' doc <- list(type = "Feature", stac_extensions = sdm_extension(), bbox = c(-71, 40, -65, 45),
+#'   assets = list(data = list(href = "https://example.org/surface.tif", roles = "data")))
+#' sdm_to_json(doc)
+#' cat(sdm_to_json(doc, arrays = "inline"))
 #' @importFrom jsonlite toJSON
 #' @export
 #' @concept assemble
-sdm_to_json <- function(x, pretty = TRUE) {
+sdm_to_json <- function(x, pretty = TRUE, arrays = c("expanded", "inline")) {
   stopifnot(is.list(x))
-  json <- jsonlite::toJSON(json_prep(x), auto_unbox = TRUE, pretty = pretty, null = "null",
+  arrays <- match.arg(arrays)
+  x      <- json_prep(x)
+  if (arrays == "inline") x <- inline_scalars(x)
+  json <- jsonlite::toJSON(x, auto_unbox = TRUE, pretty = pretty, null = "null",
                            na = "null", digits = NA)
   as.character(json)
+}
+
+# after json_prep(): an array whose entries are all scalars of one kind (or null) becomes an
+# atomic vector kept as an array, which jsonlite writes on one line. an array that mixes
+# strings with numbers or booleans stays a list, as json has no vector for it.
+inline_scalars <- function(x) {
+  if (!is.list(x)) return(x)
+  if (!is.null(names(x)) || !length(x)) return(lapply(x, inline_scalars))
+  scalar <- vapply(x, function(e) is.null(e) || (is.atomic(e) && length(e) == 1 && is.null(names(e))), logical(1))
+  if (!all(scalar)) return(lapply(x, inline_scalars))
+  kind <- unique(vapply(Filter(function(e) !is.null(e) && !is.na(e), x), function(e) {
+    if (is.character(e)) "character" else if (is.logical(e)) "logical" else "numeric"
+  }, character(1)))
+  if (length(kind) > 1) return(x)
+  I(unlist(lapply(x, function(e) if (is.null(e)) NA else e)))
 }
 
 #' Write a STAC document or a diagnostics bundle as JSON
@@ -78,6 +102,8 @@ sdm_to_json <- function(x, pretty = TRUE) {
 #' @param x a document as a nested list
 #' @param path file to write; folders are created
 #' @param pretty indent the output
+#' @param arrays layout of arrays of scalars, `"expanded"` (default) or `"inline"`; see
+#'   [sdm_to_json()]
 #' @return `path`, invisibly
 #' @examples
 #' f <- tempfile(fileext = ".json")
@@ -86,12 +112,13 @@ sdm_to_json <- function(x, pretty = TRUE) {
 #' @seealso [sdm_to_json()] for the rules that keep arrays arrays
 #' @export
 #' @concept assemble
-sdm_write <- function(x, path, pretty = TRUE) {
+sdm_write <- function(x, path, pretty = TRUE, arrays = c("expanded", "inline")) {
   stopifnot(is.list(x), is_string(path))
+  arrays <- match.arg(arrays)
   dir.create(dirname(path), recursive = TRUE, showWarnings = FALSE)
   con <- file(path, open = "wb", encoding = "UTF-8")
   on.exit(close(con))
-  writeLines(enc2utf8(sdm_to_json(x, pretty = pretty)), con, useBytes = TRUE)
+  writeLines(enc2utf8(sdm_to_json(x, pretty = pretty, arrays = arrays)), con, useBytes = TRUE)
   invisible(path)
 }
 
@@ -139,6 +166,8 @@ sdm_link <- function(rel, href, type = NULL, title = NULL, ...) {
 #'   (`uncertainty_type = "se"`, `of = "data"`, `diagnostic = "roc"`, `predictor = "depth"`,
 #'   `report_standard = "odmap"`, `spatial_key = sdm_spatial_key(...)`, `month = 2`,
 #'   `season = "winter"`); a namespaced name such as `"raster:bands"` passes through
+#' @param version version of the extension to check the `sdm:` fields against: `"1.1.0"`
+#'   (default) or `"1.0.0"`
 #' @return a named list
 #' @examples
 #' sdm_asset("https://example.org/sdm/probability_se.tif", roles = "uncertainty",
@@ -146,8 +175,9 @@ sdm_link <- function(rel, href, type = NULL, title = NULL, ...) {
 #' @export
 #' @concept assemble
 sdm_asset <- function(href, roles = "data", title = NULL, description = NULL,
-                      type = sdm_media_type(href), path = NULL, ...) {
+                      type = sdm_media_type(href), path = NULL, ..., version = "1.1.0") {
   stopifnot(is_string(href), is.character(roles), length(roles) >= 1)
+  version <- check_version(version)
   if (is.null(path) && !is_url(href) && file.exists(href) && !dir.exists(href)) path <- href
   extra <- sdm_names(list(...))
   for (f in intersect(c("sdm:month", "sdm:h3_resolution"), names(extra))) {
@@ -162,7 +192,7 @@ sdm_asset <- function(href, roles = "data", title = NULL, description = NULL,
     asset[["file:checksum"]] <- sdm_checksum(path)
     attr(asset, "sdm_path")  <- normalizePath(path)
   }
-  check_fields(asset[startsWith(names(asset), "sdm:")], "asset", what = "asset fields")
+  check_fields(asset[startsWith(names(asset), "sdm:")], "asset", version = version, what = "asset fields")
   asset
 }
 
@@ -181,7 +211,17 @@ used_extensions <- function(doc) {
     if (has("processing:")) STAC_EXT[["processing"]],
     if (has("cube:")) STAC_EXT[["datacube"]],
     if (any(c("version", "deprecated") %in% keys)) STAC_EXT[["version"]],
-    if (any(rels %in% c("pmtiles", "xyz", "tilejson", "wmts", "3dtiles"))) STAC_EXT[["web_map_links"]])
+    if (any(rels %in% c("pmtiles", "xyz", "tilejson", "wmts", "3dtiles"))) STAC_EXT[["web_map_links"]],
+    # item_assets is a core field from stac 1.1.0 on; before that it is an extension
+    if (!is.null(doc$item_assets) && identical(doc$stac_version, "1.0.0")) STAC_EXT[["item_assets"]])
+}
+
+# a version of stac the constructors write
+check_stac_version <- function(stac_version) {
+  if (!is_string(stac_version) || !stac_version %in% STAC_VERSIONS) {
+    stop("`stac_version` must be one of: ", paste(STAC_VERSIONS, collapse = ", "), call. = FALSE)
+  }
+  stac_version
 }
 
 # stac_extensions of a document: those its fields need, any others it already lists, and the
@@ -194,7 +234,7 @@ extension_list <- function(doc, extra = NULL) {
 
 # stop with the errors of a validation
 stop_invalid <- function(v, what) {
-  if (v$ok) return(invisible(TRUE))
+  if (!isFALSE(v$ok)) return(invisible(TRUE))
   cli::cli_abort(c(
     "{what} is not valid against the SDM extension:",
     stats::setNames(paste0(v$errors$pointer, ": ", v$errors$message), rep("x", nrow(v$errors)))),
@@ -205,7 +245,8 @@ stop_invalid <- function(v, what) {
 
 #' Build a STAC Item for an SDM surface
 #'
-#' Assembles a STAC 1.1.0 Item around a `sdm:` block and validates it. The structural
+#' Assembles a STAC Item (1.1.0 unless `stac_version` says otherwise) around a `sdm:` block and
+#' validates it. The structural
 #' extensions in use (projection, raster, table, file, scientific, processing, version, datacube,
 #' web-map-links) are recognised from the fields and listed in `stac_extensions`.
 #'
@@ -220,10 +261,14 @@ stop_invalid <- function(v, what) {
 #' @param title,description human-readable text
 #' @param collection id of the Collection the Item belongs to
 #' @param links list of links from [sdm_link()]
-#' @param version version of the Item (version extension)
+#' @param version version of the Item itself, the `version` field of the version extension (a
+#'   data version such as `"v7"`); not the version of the SDM extension, which is `sdm_version`
 #' @param extensions further extension identifiers to list
 #' @param ... further properties, e.g. `"sci:citation" = "..."`, `"processing:lineage" = "..."`
-#' @param sdm_version version of the SDM extension the Item is written for
+#' @param sdm_version version of the SDM extension the Item is written for: `"1.1.0"` (default)
+#'   or `"1.0.0"`. It decides the identifier in `stac_extensions` and with it the schema the Item
+#'   is checked against. Build `props` with the same `version` in [sdm_props()].
+#' @param stac_version STAC version to stamp: `"1.1.0"` (default) or `"1.0.0"`
 #' @return the Item as a nested list; write it with [sdm_write()]
 #' @examples
 #' item <- sdm_item(
@@ -238,7 +283,9 @@ stop_invalid <- function(v, what) {
 sdm_item <- function(id, props, assets = list(), bbox = NULL, geometry = NULL, datetime = NULL,
                      start_datetime = NULL, end_datetime = NULL, title = NULL, description = NULL,
                      collection = NULL, links = list(), version = NULL, extensions = NULL, ...,
-                     sdm_version = "1.1.0") {
+                     sdm_version = "1.1.0", stac_version = "1.1.0") {
+  sdm_version  <- check_version(sdm_version)
+  stac_version <- check_stac_version(stac_version)
   stopifnot(is_string(id), is.list(props), is.list(assets), is.list(links),
             "`assets` must be named by asset key" = !length(assets) || !is.null(names(assets)),
             "`bbox` must be c(west, south, east, north)" = is.null(bbox) || (is.numeric(bbox) && length(bbox) == 4))
@@ -265,7 +312,7 @@ sdm_item <- function(id, props, assets = list(), bbox = NULL, geometry = NULL, d
 
   item <- list(
     type            = "Feature",
-    stac_version    = STAC_VERSION,
+    stac_version    = stac_version,
     stac_extensions = list(),
     id              = id,
     geometry        = geometry,
@@ -284,6 +331,13 @@ sdm_item <- function(id, props, assets = list(), bbox = NULL, geometry = NULL, d
 # terra datatype -> raster extension data_type
 RASTER_TYPES <- c(INT1U = "uint8", INT1S = "int8", INT2U = "uint16", INT2S = "int16", INT4U = "uint32",
                   INT4S = "int32", INT8U = "uint64", INT8S = "int64", FLT4S = "float32", FLT8S = "float64")
+
+# statistics of each band of a raster, as gdal embeds them: minimum, maximum, mean, standard
+# deviation (of the population) and the share of valid cells in percent
+band_statistics <- function(r) {
+  st <- terra::global(r, c("min", "max", "mean", "std", "notNA"), na.rm = TRUE)
+  data.frame(min = st$min, max = st$max, mean = st$mean, std = st$std, valid = 100 * st$notNA / terra::ncell(r))
+}
 
 # projection and raster extension fields of a raster file, plus its lon/lat bbox
 raster_fields <- function(path, unit = NULL, stats = TRUE) {
@@ -309,7 +363,7 @@ raster_fields <- function(path, unit = NULL, stats = TRUE) {
     `proj:transform` = c(res[1], 0, bb[1], 0, -res[2], bb[4], 0, 0, 1),
     `proj:bbox`      = bb))
   dt <- terra::datatype(r)
-  st <- if (stats) terra::global(r, c("min", "max", "mean", "sd"), na.rm = TRUE) else NULL
+  st <- if (stats) band_statistics(r) else NULL
   bands <- lapply(seq_len(terra::nlyr(r)), function(i) {
     compact(list(
       name       = if (nzchar(names(r)[i])) names(r)[i],
@@ -317,7 +371,8 @@ raster_fields <- function(path, unit = NULL, stats = TRUE) {
       nodata     = if (startsWith(dt[i], "FLT")) "nan" else if (!is.na(terra::NAflag(r))) terra::NAflag(r),
       unit       = unit,
       statistics = if (!is.null(st) && all(is.finite(unlist(st[i, ])))) list(
-        minimum = st$min[i], maximum = st$max[i], mean = st$mean[i], stddev = st$sd[i])))
+        minimum = st$min[i], maximum = st$max[i], mean = st$mean[i], stddev = st$std[i],
+        valid_percent = st$valid[i])))
   })
   list(bbox = bb_ll, fields = c(proj, list(`raster:bands` = bands)))
 }
@@ -424,9 +479,14 @@ items_summaries <- function(items) {
 #' @param keywords character vector
 #' @param links further links from [sdm_link()]
 #' @param assets,item_assets named lists of assets and asset definitions
-#' @param version version of the Collection (version extension)
+#' @param version version of the Collection itself, the `version` field of the version
+#'   extension; not the version of the SDM extension, which is `sdm_version`
 #' @param ... further top-level fields, e.g. `"sci:citation" = "..."`
-#' @param sdm_version version of the SDM extension
+#' @param sdm_version version of the SDM extension the Collection is written for: `"1.1.0"`
+#'   (default) or `"1.0.0"`; see [sdm_item()]
+#' @param stac_version STAC version to stamp: `"1.1.0"` (default) or `"1.0.0"`. Under 1.0.0
+#'   `item_assets` is not a core field, so the identifier of the item-assets extension is listed
+#'   when it is used.
 #' @return the Collection as a nested list
 #' @examples
 #' item <- sdm_item("example-gadus_morhua",
@@ -440,7 +500,9 @@ items_summaries <- function(items) {
 sdm_collection <- function(id, description, items = list(), title = NULL, props = NULL,
                            license = "CC-BY-4.0", providers = NULL, keywords = NULL, links = list(),
                            assets = NULL, item_assets = NULL, version = NULL, ...,
-                           sdm_version = "1.1.0") {
+                           sdm_version = "1.1.0", stac_version = "1.1.0") {
+  sdm_version  <- check_version(sdm_version)
+  stac_version <- check_stac_version(stac_version)
   stopifnot(is_string(id), is_string(description), is.list(items), is.list(links))
   if (length(items) && !is.null(items$type)) items <- list(items)
   ext       <- items_extent(items)
@@ -451,7 +513,7 @@ sdm_collection <- function(id, description, items = list(), title = NULL, props 
   coll <- c(
     compact(list(
       type            = "Collection",
-      stac_version    = STAC_VERSION,
+      stac_version    = stac_version,
       stac_extensions = list(),
       id              = id,
       title           = title,
@@ -545,18 +607,21 @@ sdm_collection_merge <- function(collection, item) {
 #' @param children Collections (from [sdm_collection()]) or their ids, linked as
 #'   `./<id>/collection.json`
 #' @param links further links from [sdm_link()]
+#' @param stac_version STAC version to stamp: `"1.1.0"` (default) or `"1.0.0"`
 #' @return the Catalog as a nested list
 #' @examples
 #' sdm_catalog("example", "SDM surfaces of the Example Marine Institute", children = "ranges")$links
 #' @export
 #' @concept assemble
-sdm_catalog <- function(id, description, title = NULL, children = list(), links = list()) {
+sdm_catalog <- function(id, description, title = NULL, children = list(), links = list(),
+                        stac_version = "1.1.0") {
+  stac_version <- check_stac_version(stac_version)
   stopifnot(is_string(id), is_string(description), is.list(links))
   if (is.list(children) && !is.null(children$type)) children <- list(children)
   ids <- vapply(children, function(ch) if (is.list(ch)) ch$id else as.character(ch), character(1))
   compact(list(
     type         = "Catalog",
-    stac_version = STAC_VERSION,
+    stac_version = stac_version,
     id           = id,
     title        = title,
     description  = description,
@@ -800,7 +865,10 @@ sdm_write_catalog <- function(dir, collection, items = list(), catalog = NULL, i
   coll_path <- sdm_write(collection, file.path(dir_coll, "collection.json"))
 
   cat_path <- file.path(dir, "catalog.json")
-  root     <- if (file.exists(cat_path)) sdm_read(cat_path) else catalog %||% sdm_catalog(sdm_slug(basename(normalizePath(dir))), "Species distribution models")
+  # a root catalog that is made here follows the stac version of the collection
+  root     <- if (file.exists(cat_path)) sdm_read(cat_path) else catalog %||% sdm_catalog(
+    sdm_slug(basename(normalizePath(dir))), "Species distribution models",
+    stac_version = if (isTRUE(collection$stac_version %in% STAC_VERSIONS)) collection$stac_version else STAC_VERSIONS[1])
   link     <- child_link(cid)
   if (!any(vapply(root$links, function(l) identical(l$rel, "child") && identical(l$href, link$href), logical(1)))) {
     root$links <- c(root$links, list(link))

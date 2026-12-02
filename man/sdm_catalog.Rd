@@ -4,7 +4,14 @@
 \alias{sdm_catalog}
 \title{Build a STAC Catalog}
 \usage{
-sdm_catalog(id, description, title = NULL, children = list(), links = list())
+sdm_catalog(
+  id,
+  description,
+  title = NULL,
+  children = list(),
+  links = list(),
+  stac_version = "1.1.0"
+)
 }
 \arguments{
 \item{id}{Catalog id}
@@ -17,6 +24,8 @@ sdm_catalog(id, description, title = NULL, children = list(), links = list())
 \verb{./<id>/collection.json}}
 
 \item{links}{further links from \code{\link[=sdm_link]{sdm_link()}}}
+
+\item{stac_version}{STAC version to stamp: \code{"1.1.0"} (default) or \code{"1.0.0"}}
 }
 \value{
 the Catalog as a nested list

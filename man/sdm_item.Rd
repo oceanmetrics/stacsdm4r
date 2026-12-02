@@ -20,7 +20,8 @@ sdm_item(
   version = NULL,
   extensions = NULL,
   ...,
-  sdm_version = "1.1.0"
+  sdm_version = "1.1.0",
+  stac_version = "1.1.0"
 )
 }
 \arguments{
@@ -45,19 +46,25 @@ either this or both \code{start_datetime} and \code{end_datetime}; when neither 
 
 \item{links}{list of links from \code{\link[=sdm_link]{sdm_link()}}}
 
-\item{version}{version of the Item (version extension)}
+\item{version}{version of the Item itself, the \code{version} field of the version extension (a
+data version such as \code{"v7"}); not the version of the SDM extension, which is \code{sdm_version}}
 
 \item{extensions}{further extension identifiers to list}
 
 \item{...}{further properties, e.g. \code{"sci:citation" = "..."}, \code{"processing:lineage" = "..."}}
 
-\item{sdm_version}{version of the SDM extension the Item is written for}
+\item{sdm_version}{version of the SDM extension the Item is written for: \code{"1.1.0"} (default)
+or \code{"1.0.0"}. It decides the identifier in \code{stac_extensions} and with it the schema the Item
+is checked against. Build \code{props} with the same \code{version} in \code{\link[=sdm_props]{sdm_props()}}.}
+
+\item{stac_version}{STAC version to stamp: \code{"1.1.0"} (default) or \code{"1.0.0"}}
 }
 \value{
 the Item as a nested list; write it with \code{\link[=sdm_write]{sdm_write()}}
 }
 \description{
-Assembles a STAC 1.1.0 Item around a \verb{sdm:} block and validates it. The structural
+Assembles a STAC Item (1.1.0 unless \code{stac_version} says otherwise) around a \verb{sdm:} block and
+validates it. The structural
 extensions in use (projection, raster, table, file, scientific, processing, version, datacube,
 web-map-links) are recognised from the fields and listed in \code{stac_extensions}.
 }

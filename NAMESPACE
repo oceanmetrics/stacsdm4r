@@ -5,6 +5,8 @@ S3method(print,sdm_odmap_check)
 S3method(print,sdm_published)
 S3method(print,sdm_validation)
 S3method(sdm_diagnostics_from,ENMevaluation)
+S3method(sdm_diagnostics_from,MaxEnt)
+S3method(sdm_diagnostics_from,MaxEnt_model)
 S3method(sdm_diagnostics_from,default)
 S3method(sdm_diagnostics_from,gam)
 S3method(sdm_diagnostics_from,list)
@@ -98,6 +100,7 @@ importFrom(jsonlite,
   write_json
 )
 importFrom(jsonvalidate,json_validator)
+importFrom(methods,slot)
 importFrom(stats,
   median,
   na.omit,

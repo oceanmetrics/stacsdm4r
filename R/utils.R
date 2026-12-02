@@ -1,8 +1,5 @@
 # constants ----
 
-# stac version written by the assemble functions
-STAC_VERSION <- "1.1.0"
-
 # structural extensions the assemble functions fill from files
 STAC_EXT <- c(
   projection    = "https://stac-extensions.github.io/projection/v2.0.0/schema.json",
@@ -13,7 +10,11 @@ STAC_EXT <- c(
   scientific    = "https://stac-extensions.github.io/scientific/v1.0.0/schema.json",
   processing    = "https://stac-extensions.github.io/processing/v1.2.0/schema.json",
   web_map_links = "https://stac-extensions.github.io/web-map-links/v1.2.0/schema.json",
-  datacube      = "https://stac-extensions.github.io/datacube/v2.2.0/schema.json")
+  datacube      = "https://stac-extensions.github.io/datacube/v2.2.0/schema.json",
+  item_assets   = "https://stac-extensions.github.io/item-assets/v1.0.0/schema.json")
+
+# versions of stac the assemble functions write, the default first
+STAC_VERSIONS <- c("1.1.0", "1.0.0")
 
 # media types of the three representations and their companions
 MEDIA_TYPES <- c(
@@ -59,7 +60,11 @@ compact <- function(x) x[!vapply(x, is.null, logical(1))]
 # a length-one, non-missing, non-empty string
 is_string <- function(x) is.character(x) && length(x) == 1 && !is.na(x) && nzchar(x)
 
+is_count <- function(x) is.numeric(x) && length(x) == 1 && !is.na(x) && x >= 1 && x == floor(x)
 is_url <- function(x) is_string(x) && grepl("^https?://", x)
+
+# whether an optional package is installed
+has_pkg <- function(pkg) requireNamespace(pkg, quietly = TRUE)
 
 # stop with a clear message when an optional package is missing
 need_pkg <- function(pkg, why) {
@@ -311,6 +316,12 @@ sdm_read <- function(x) {
 }
 
 # document, its json text and where it came from, for a list, a json string, a path or a url
+# whether a string is json text (an object or an array) and not a path or a url. looked at
+# before anything asks the file system: a document is far longer than a path may be
+is_json_text <- function(x) {
+  is.character(x) && length(x) == 1 && !is.na(x) && grepl("^[[:space:]]*[\\[{]", substr(x, 1, 256))
+}
+
 read_json <- function(x) {
   if (is.list(x)) {
     return(list(doc = x, json = NULL, source = attr(x, "sdm_source", exact = TRUE)))
@@ -318,15 +329,17 @@ read_json <- function(x) {
   if (!is.character(x) || length(x) != 1 || is.na(x)) {
     stop("`x` must be a list, a JSON string, a path or a URL.", call. = FALSE)
   }
-  if (is_url(x)) {
+  x <- as.character(x)
+  if (is_json_text(x)) {
+    # the text itself is what is parsed and validated: it is never tried as a path
+    json   <- x
+    source <- NULL
+  } else if (is_url(x)) {
     resp <- httr2::request(x) |>
       httr2::req_user_agent(user_agent()) |>
       httr2::req_perform()
     json   <- httr2::resp_body_string(resp)
     source <- x
-  } else if (grepl("^\\s*[\\[{]", x)) {
-    json   <- x
-    source <- NULL
   } else {
     if (!file.exists(x)) stop("file not found: ", x, call. = FALSE)
     json   <- paste(readLines(x, warn = FALSE, encoding = "UTF-8"), collapse = "\n")

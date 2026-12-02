@@ -24,7 +24,8 @@ sdm_props(
   evaluation = NULL,
   sql_template = NULL,
   ...,
-  version = "1.1.0"
+  version = "1.1.0",
+  check = TRUE
 )
 }
 \arguments{
@@ -50,7 +51,11 @@ sdm_props(
 (and names)}
 
 \item{env_datetime}{\code{c(start, end)} vintage of the environmental layers: RFC 3339 strings,
-\code{Date}s, \code{POSIXct}s or years; \code{NA} for an open end}
+\code{Date}s, \code{POSIXct}s or years (0001 to 9999); \code{NA} for an open end. A year outside of that
+range (a paleo period such as \code{-21000}) is refused with an error of class
+\code{sdm_no_representation}: the specification has no representation for it. The field is
+returned as a character vector of length two (\code{NA} for an open end) wrapped in \code{I()}, which
+both \code{\link[=sdm_to_json]{sdm_to_json()}} and \code{jsonlite::toJSON()} write as a JSON array (\code{NA} as \code{null}).}
 
 \item{climatological}{\code{TRUE} when the interval is a representative recurring period}
 
@@ -73,7 +78,13 @@ a list of \code{\link[=sdm_taxon]{sdm_taxon()}} objects; not together with \code
 (the \verb{sdm:} namespace is closed); a namespaced name such as \code{"myapp:review_status"} passes
 through}
 
-\item{version}{version of the extension to check against: \code{"1.1.0"} or \code{"1.0.0"}}
+\item{version}{version of the extension to check against: \code{"1.1.0"} (default) or \code{"1.0.0"}.
+Pass the same one as \code{sdm_version} to \code{\link[=sdm_item]{sdm_item()}} and \code{\link[=sdm_collection]{sdm_collection()}}.}
+
+\item{check}{whether to check the block against the JSON Schema of \code{version} (default
+\code{TRUE}). With \code{FALSE} the block is returned as built, for a caller that validates the whole
+document later with \code{\link[=sdm_validate]{sdm_validate()}}; an \code{env_datetime} that cannot be written is refused
+either way.}
 }
 \value{
 a named list of \verb{sdm:} fields, ready for \code{\link[=sdm_item]{sdm_item()}} or \code{\link[=sdm_collection]{sdm_collection()}}

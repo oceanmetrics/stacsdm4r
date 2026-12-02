@@ -18,7 +18,8 @@ sdm_collection(
   item_assets = NULL,
   version = NULL,
   ...,
-  sdm_version = "1.1.0"
+  sdm_version = "1.1.0",
+  stac_version = "1.1.0"
 )
 }
 \arguments{
@@ -43,11 +44,17 @@ leaves the top level without \verb{sdm:} fields}
 
 \item{assets, item_assets}{named lists of assets and asset definitions}
 
-\item{version}{version of the Collection (version extension)}
+\item{version}{version of the Collection itself, the \code{version} field of the version
+extension; not the version of the SDM extension, which is \code{sdm_version}}
 
 \item{...}{further top-level fields, e.g. \code{"sci:citation" = "..."}}
 
-\item{sdm_version}{version of the SDM extension}
+\item{sdm_version}{version of the SDM extension the Collection is written for: \code{"1.1.0"}
+(default) or \code{"1.0.0"}; see \code{\link[=sdm_item]{sdm_item()}}}
+
+\item{stac_version}{STAC version to stamp: \code{"1.1.0"} (default) or \code{"1.0.0"}. Under 1.0.0
+\code{item_assets} is not a core field, so the identifier of the item-assets extension is listed
+when it is used.}
 }
 \value{
 the Collection as a nested list

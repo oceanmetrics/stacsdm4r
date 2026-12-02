@@ -36,10 +36,21 @@ record still belongs in the catalog as an asset with role \code{report} and
 Mapping: \code{data$occurrence$taxon} to \code{sdm:taxon} (or \code{sdm:taxa}),
 \code{data$environment$variableNames} to \code{sdm:predictors}, \code{data$environment$yearMin}/\code{yearMax} to
 \code{sdm:env_datetime}, \code{model$algorithms} to \code{sdm:method}, algorithm settings, partition and
-threshold rules to \code{sdm:method_detail}, \code{prediction$continuous$units}, \code{minVal}, \code{maxVal} to
-\code{sdm:value_unit} and \code{sdm:value_range}, and the numeric statistics of
+threshold rules to \code{sdm:method_detail}, \code{prediction$continuous$units} to \code{sdm:value_unit}, and
+the numeric statistics of
 \code{assessment$trainingDataStats}, \code{testingDataStats} and \code{evaluationDataStats} to
 \code{sdm:evaluation} metrics with the partitions \code{train}, \code{validation} and \code{test}.
+
+\code{sdm:value_range} is the nominal domain of the value, and is set only where the prediction
+block names it: \code{c(0, 1)} for a thresholded prediction and for a scale that is bounded by
+definition (\code{prediction$continuous$units}, or \code{prediction$notes}, naming \code{cloglog},
+\code{logistic} or a probability). \code{prediction$continuous$minVal} and \code{maxVal} are not used: they
+are extrema that were observed (some tools record there the values at the occurrence points
+only), not the domain; the observed extrema of a raster go in \code{raster:bands} statistics,
+which \code{\link[=sdm_item_from_raster]{sdm_item_from_raster()}} fills. Give \code{value_range} as an argument for another scale.
+
+A \code{yearMin} or \code{yearMax} before 0001 or after 9999 (a paleo layer) cannot be written as
+\code{sdm:env_datetime} and is refused; pass \code{env_datetime = NULL} to leave the field unset.
 }
 \examples{
 rmm <- list(

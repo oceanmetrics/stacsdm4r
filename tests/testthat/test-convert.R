@@ -4,7 +4,28 @@ test_that("the tool report names every external tool once", {
   expect_named(t, c("tool", "available", "detail", "used_by"))
   expect_setequal(t$tool, c("terra", "gdal", "gdal_cog", "sf", "arrow", "tippecanoe", "freestiler", "rashid"))
   expect_type(t$available, "logical")
-  expect_true(all(is.na(t$detail[!t$available])))
+  expect_true(all(is.na(t$detail[!t$available & t$tool != "rashid"])))
+})
+
+test_that("rashid counts as available from the supported version on, and an older one is named", {
+  skip_on_os("windows")
+  put <- function(version, env = parent.frame()) {
+    dir <- fx_dir(env)
+    exe <- file.path(dir, "rashid")
+    writeLines(c("#!/bin/sh", sprintf('echo "rashid, version %s"', version)), exe)
+    Sys.chmod(exe, "755")
+    dir
+  }
+  withr::with_path(put("0.1.8"), action = "prefix", {
+    t <- sdm_tools()
+    expect_false(t$available[t$tool == "rashid"])
+    expect_equal(t$detail[t$tool == "rashid"], "0.1.8 (needs 0.5.1 or later)")
+  })
+  withr::with_path(put("0.5.1"), action = "prefix", {
+    t <- sdm_tools()
+    expect_true(t$available[t$tool == "rashid"])
+    expect_equal(t$detail[t$tool == "rashid"], "0.5.1")
+  })
 })
 
 # cog ----
@@ -25,6 +46,48 @@ test_that("a raster becomes a valid COG, with a web-mercator copy on the tile gr
   expect_equal(zoom, round(zoom), tolerance = 1e-6)
   # the values of the source are kept
   expect_equal(terra::values(terra::rast(out$path))[, 1], terra::values(fx_raster())[, 1], tolerance = 1e-6)
+})
+
+test_that("each band carries its statistics in the file, valid percent included", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("sf")
+  dir <- fx_dir()
+  r   <- fx_raster()
+  r[1:10] <- NA
+  r   <- c(r, r * 2)
+  out <- sdm_cog(r, file.path(dir, "stats.tif"))
+  expect_true(out$statistics)
+  expect_true(out$is_cog && out$web_mercator$is_cog)
+  tags <- function(path) {
+    info <- grep("STATISTICS_", terra::describe(path), value = TRUE)
+    v    <- as.numeric(sub(".*=", "", info))
+    split(stats::setNames(v, sub("^\\s*STATISTICS_([A-Z_]+)=.*", "\\1", info)), rep(1:2, each = length(v) / 2))
+  }
+  t <- tags(out$path)
+  v <- terra::values(r)
+  expect_setequal(names(t[[1]]), c("MINIMUM", "MAXIMUM", "MEAN", "STDDEV", "VALID_PERCENT"))
+  expect_equal(t[[1]][["MEAN"]], mean(v[, 1], na.rm = TRUE), tolerance = 1e-6)
+  expect_equal(t[[2]][["MAXIMUM"]], max(v[, 2], na.rm = TRUE), tolerance = 1e-6)
+  expect_equal(t[[1]][["VALID_PERCENT"]], 100 * (1 - 10 / terra::ncell(r)), tolerance = 1e-5)
+  # population standard deviation, as gdal computes it
+  expect_equal(t[[1]][["STDDEV"]], sqrt(mean((v[, 1] - mean(v[, 1], na.rm = TRUE))^2, na.rm = TRUE)), tolerance = 1e-6)
+  # the copy on the tile grid has statistics of its own cells, most of which lie outside the data
+  w <- tags(out$web_mercator$path)
+  expect_setequal(names(w[[2]]), names(t[[2]]))
+  expect_lt(w[[1]][["VALID_PERCENT"]], 100)
+  # the values are those terra wrote, and the item reports the same statistics
+  expect_equal(terra::values(terra::rast(out$path)), v, tolerance = 1e-6, ignore_attr = TRUE)
+  band <- sdm_item_from_raster(out, fx_props(), datetime = "2019-01-01")$assets$data[["raster:bands"]][[1]]
+  expect_equal(band$statistics$valid_percent, t[[1]][["VALID_PERCENT"]], tolerance = 1e-5)
+  expect_equal(band$statistics$stddev, t[[1]][["STDDEV"]], tolerance = 1e-6)
+})
+
+test_that("without sf the COG is still written, with the statistics terra gives", {
+  skip_if_not_installed("terra")
+  local_mocked_bindings(has_pkg = function(pkg) !identical(pkg, "sf"))
+  out <- sdm_cog(fx_raster(), file.path(fx_dir(), "plain.tif"), web_mercator = FALSE)
+  expect_false(out$statistics)
+  expect_true(out$is_cog)
 })
 
 test_that("web_mercator = FALSE writes one file; a path is accepted as the source", {
