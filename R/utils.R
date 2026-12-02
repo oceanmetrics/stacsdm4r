@@ -357,5 +357,6 @@ resolve_href <- function(href, base = NULL) {
 # bytes as a short human-readable string
 fmt_bytes <- function(b) {
   if (is.null(b) || is.na(b)) return("?")
-  if (b < 1024^2) sprintf("%.1f kB", b / 1024) else sprintf("%.1f MB", b / 1024^2)
+  if (is.infinite(b)) return("unlimited")
+  if (b < 1024) sprintf("%d B", as.integer(b)) else if (b < 1024^2) sprintf("%.1f kB", b / 1024) else if (b < 1024^3) sprintf("%.1f MB", b / 1024^2) else sprintf("%.1f GB", b / 1024^3)
 }

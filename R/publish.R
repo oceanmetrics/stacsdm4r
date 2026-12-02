@@ -6,6 +6,79 @@ PUBLISH_API <- "https://publish.oceanmetrics.io/v1"
 # quota of the free tier, used when the api does not report one
 FREE_QUOTA_BYTES <- 10 * 1024^2
 
+# what the hosted api stores, by the media type an asset declares (parameters ignored); anything
+# else (.rds, text/html, application/octet-stream, ...) is refused by the server with 422
+HOSTED_TYPES <- c(
+  "image/tiff", "application/vnd.apache.parquet", "application/x-parquet", "application/parquet",
+  "application/vnd.pmtiles", "image/png", "application/pdf", "image/svg+xml", "application/json",
+  "application/geo+json", "text/csv")
+
+# kinds the server reads whole, and the most it reads of one; the largest item and collection
+# documents it accepts
+HOSTED_TEXT_TYPES     <- c("image/svg+xml", "application/json", "application/geo+json", "text/csv")
+HOSTED_TEXT_MAX_BYTES <- 8 * 1024^2
+HOSTED_ITEM_MAX_BYTES <- 1024^2
+HOSTED_COLLECTION_MAX_BYTES <- 256 * 1024
+HOSTED_MAX_ASSETS     <- 50
+
+# the path segments of the hosted api, by the server's own rules: <user> and <collection> are
+# lower-case slugs without `--`, <item> is the item id, and none is `v<digits>` alone (a folder
+# of that name is cached for a year, so its files could not be replaced or taken down)
+check_hosted_names <- function(user = NULL, collection = NULL, item = NULL) {
+  problems <- character()
+  slug <- function(x, what) {
+    if (is.null(x)) return()
+    ok <- is_string(x) && grepl("^[a-z0-9]([a-z0-9_.-]{0,62}[a-z0-9])?$", x) && !grepl("..", x, fixed = TRUE) && !grepl("--", x, fixed = TRUE)
+    if (!ok) problems <<- c(problems, sprintf("%s '%s': use lower-case letters, digits and _ . - (at most 64, starting and ending with a letter or digit, no `--` and no `..`)", what, x))
+  }
+  slug(user, "user")
+  slug(collection, "collection")
+  if (!is.null(item)) {
+    ok <- is_string(item) && grepl("^[A-Za-z0-9][A-Za-z0-9_.-]{0,159}$", item) && !grepl("..", item, fixed = TRUE)
+    if (!ok) problems <- c(problems, sprintf("item '%s': use letters, digits and _ . - (at most 160, starting with a letter or digit, no `..`)", item))
+  }
+  for (what in c("user", "collection", "item")) {
+    x <- get(what)
+    if (is_string(x) && grepl("^v[0-9]+$", x, ignore.case = TRUE)) {
+      problems <- c(problems, sprintf("%s '%s': a name that is only `v` and digits is reserved for versioned folders; add to it (v2-gam, cod-v2)", what, x))
+    }
+  }
+  if (length(problems)) {
+    cli::cli_abort(c("The hosted API does not accept these names:", stats::setNames(problems, rep("x", length(problems))),
+                     "i" = "Rename before publishing: sdm_slug() makes a safe name."),
+                   class = "sdm_bad_name", call = NULL)
+  }
+  invisible(TRUE)
+}
+
+# the assets of an item that would be uploaded, checked against what the server stores
+check_hosted_assets <- function(it, files) {
+  problems <- character()
+  keys <- names(it$doc$assets)
+  if (length(keys) > HOSTED_MAX_ASSETS) problems <- c(problems, sprintf("%d assets: at most %d an Item", length(keys), HOSTED_MAX_ASSETS))
+  bad_key <- keys[!grepl("^[A-Za-z0-9][A-Za-z0-9_.:-]{0,63}$", keys)]
+  if (length(bad_key)) problems <- c(problems, sprintf("asset key '%s': use letters, digits and _ . : - (at most 64)", bad_key))
+  for (k in names(files)) {
+    type <- it$doc$assets[[k]]$type
+    base <- if (is_string(type)) tolower(trimws(strsplit(type, ";", fixed = TRUE)[[1]][1])) else NA_character_
+    if (is.na(base) || !base %in% HOSTED_TYPES) {
+      problems <- c(problems, sprintf("asset '%s' (%s, type %s): not a kind of file the hosted API stores", k, basename(files[[k]]),
+                                      if (is.na(base)) "missing" else base))
+    } else if (base %in% HOSTED_TEXT_TYPES && file.size(files[[k]]) > HOSTED_TEXT_MAX_BYTES) {
+      problems <- c(problems, sprintf("asset '%s' (%s): a %s file may hold %s at most", k, basename(files[[k]]), base, fmt_bytes(HOSTED_TEXT_MAX_BYTES)))
+    }
+  }
+  if (file.size(it$path) > HOSTED_ITEM_MAX_BYTES) problems <- c(problems, sprintf("the Item document is larger than %s", fmt_bytes(HOSTED_ITEM_MAX_BYTES)))
+  if (length(problems)) {
+    cli::cli_abort(c(
+      "Item {.val {it$id}} cannot be published to the hosted API:", stats::setNames(problems, rep("x", length(problems))),
+      "i" = "It stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV. Keep any other file elsewhere and give the asset its {.code https://} href: such an asset is not uploaded and costs no quota.",
+      "i" = "Nothing was uploaded."),
+      class = "sdm_asset_not_hosted", call = NULL)
+  }
+  invisible(TRUE)
+}
+
 # api base url: the argument, then the env var STACSDM_API, then the default
 resolve_api <- function(api = NULL) {
   if (is.null(api) || !nzchar(api)) api <- Sys.getenv("STACSDM_API", unset = PUBLISH_API)
@@ -55,30 +128,52 @@ api_body <- function(resp) {
   tryCatch(httr2::resp_body_json(resp, simplifyVector = FALSE), error = function(e) list())
 }
 
+# the problems of a 422 `invalid_item` as a data frame (pointer, message): from `details[]`
+# (objects) when present, else by splitting the lines of `errors[]`, "<json pointer>: <message>"
+api_findings <- function(body) {
+  rows <- list()
+  if (is.list(body$details) && length(body$details)) {
+    rows <- lapply(body$details, function(d) {
+      if (is.list(d)) list(d$pointer %||% "", d$message %||% "") else list("", as.character(d))
+    })
+  } else if (length(body$errors)) {
+    rows <- lapply(body$errors, function(e) {
+      if (is.list(e)) return(list(e$pointer %||% "", e$message %||% ""))
+      e  <- as.character(e)
+      at <- regexpr(": ", e, fixed = TRUE)
+      if (at > 0 && (at == 1 || startsWith(e, "/"))) list(substr(e, 1, at - 1), substring(e, at + 2)) else list("", e)
+    })
+  }
+  data.frame(pointer = vapply(rows, function(r) as.character(r[[1]]), character(1)),
+             message = vapply(rows, function(r) as.character(r[[2]]), character(1)), stringsAsFactors = FALSE)
+}
+
 # stop on an error status with the api's own `{error, message, ...}` body in the condition:
-# class sdm_api_<error code>, and the fields status, error, body
+# class sdm_api_<error code>, and the fields status, error, response (the parsed body) and, for
+# invalid_item, errors (data frame pointer, message). unknown fields of the body are ignored.
 api_check <- function(resp, what) {
   status <- httr2::resp_status(resp)
   if (status < 300) return(invisible(resp))
   body <- api_body(resp)
   code <- if (is_string(body$error)) body$error else paste0("http_", status)
   mb   <- function(b) if (is.null(b)) "?" else fmt_bytes(as.numeric(b))
+  findings <- if (identical(code, "invalid_item")) api_findings(body)
   detail <- switch(code,
     quota_exceeded = c(
       "x" = sprintf("Quota exceeded: %s used of %s.", mb(body$used_bytes), mb(body$quota_bytes)),
       if (is_string(body$upgrade_url)) c("i" = sprintf("More room: %s", body$upgrade_url))),
-    too_large      = c("x" = "The upload is larger than the server accepts for one Item."),
+    too_large      = c("x" = sprintf("The upload is larger than the server accepts for one Item%s.",
+                                     if (!is.null(body$max_item_bytes)) paste0(" (", mb(body$max_item_bytes), ")") else "")),
     invalid_item   = c(
       "x" = "The server rejected the Item as invalid.",
-      stats::setNames(vapply(body$errors %||% list(), function(e) {
-        if (is.list(e)) paste(c(e$pointer, e$message), collapse = ": ") else as.character(e)
-      }, character(1)), rep("*", length(body$errors %||% list())))),
+      stats::setNames(trimws(paste0(findings$pointer, ifelse(nzchar(findings$pointer), ": ", ""), findings$message)), rep("*", nrow(findings)))),
     missing_token  = ,
     invalid_token  = c("x" = "The token was not accepted.", "i" = "Check the environment variable STACSDM_TOKEN."),
     character())
   cli::cli_abort(
     c("{what}: HTTP {status} ({code}){if (is_string(body$message)) paste0(': ', body$message) else ''}", detail),
-    class = c(paste0("sdm_api_", code), "sdm_api_error"), status = status, error = code, body = body, call = NULL)
+    class = c(paste0("sdm_api_", code), "sdm_api_error"), status = status, error = code, response = body,
+    errors = findings, call = NULL)
 }
 
 # hosted api: calls ----
@@ -91,8 +186,10 @@ api_check <- function(resp, what) {
 #'   never written to disk or printed.
 #' @param api base URL of the API; default the environment variable `STACSDM_API`, then
 #'   `https://publish.oceanmetrics.io/v1`
-#' @return list with `user`, `name`, `tier`, `quota_bytes`, `used_bytes`, `items`,
-#'   `max_item_bytes`
+#' @return list with `user`, `name`, `tier`, `quota_bytes`, `used_bytes` (the stored Items and
+#'   their files, Item documents included), `items`, `max_item_bytes` (the most one Item may
+#'   hold, document and files together), `unlimited` (when `TRUE` the account has no quota and
+#'   `quota_bytes` is only a very large number), and any further fields the server adds
 #' @examples
 #' \dontrun{
 #' me <- sdm_me()
@@ -112,10 +209,11 @@ sdm_me <- function(token = NULL, api = NULL) {
 #' The check [sdm_publish()] makes before it uploads anything to the hosted API, so that an
 #' upload that cannot fit is refused at once and with a clear message.
 #'
-#' @param bytes size of the upload in bytes: the sum of the asset files
+#' @param bytes size of the upload in bytes: for each Item its document and the files it brings
+#'   (the server counts both; an asset that stays at its own `https://` address counts nothing)
 #' @param used bytes already stored for the account (`used_bytes` of [sdm_me()])
 #' @param quota quota of the account in bytes (`quota_bytes` of [sdm_me()]); the free tier has
-#'   10 MB
+#'   10 MB. `Inf` for an account without a quota (`unlimited` of [sdm_me()]).
 #' @param max_item largest single Item the server accepts (`max_item_bytes`), with
 #'   `largest_item` the largest one about to be sent
 #' @param largest_item see `max_item`
@@ -130,7 +228,9 @@ sdm_check_quota <- function(bytes, used = 0, quota = FREE_QUOTA_BYTES, max_item 
             is.numeric(quota), length(quota) == 1, quota >= 0)
   remaining <- quota - used - bytes
   ok        <- remaining >= 0
-  msg <- if (ok) {
+  msg <- if (is.infinite(quota)) {
+    sprintf("Upload of %s: the account has no quota (%s used).", fmt_bytes(bytes), fmt_bytes(used))
+  } else if (ok) {
     sprintf("Upload of %s fits the quota (%s used of %s; %s left after).",
             fmt_bytes(bytes), fmt_bytes(used), fmt_bytes(quota), fmt_bytes(remaining))
   } else {
@@ -145,11 +245,69 @@ sdm_check_quota <- function(bytes, used = 0, quota = FREE_QUOTA_BYTES, max_item 
   list(ok = ok, bytes = bytes, used = used, quota = quota, remaining = remaining, message = msg)
 }
 
+#' The plans of the hosted API
+#'
+#' `GET /plans` of the hosted API: the plans and the room each gives. Needs no token.
+#'
+#' @inheritParams sdm_me
+#' @return list with `billing`, `upgrade_url` and `plans`, a data frame with `plan`,
+#'   `quota_bytes` (`Inf` for an unlimited plan), `unlimited` and `for_sale`
+#' @examples
+#' \dontrun{
+#' sdm_plans()$plans
+#' }
+#' @export
+#' @concept publish
+sdm_plans <- function(api = NULL) {
+  resp <- api_perform(api_request(paste0(resolve_api(api), "/plans")), "Plans")
+  api_check(resp, "Plans")
+  body  <- api_body(resp)
+  plans <- body$plans %||% list()
+  unlimited <- vapply(plans, function(p) isTRUE(p$unlimited), logical(1))
+  body$plans <- data.frame(
+    plan        = vapply(plans, function(p) as.character(p$plan %||% NA), character(1)),
+    quota_bytes = ifelse(unlimited, Inf, vapply(plans, function(p) as.numeric(p$quota_bytes %||% NA), numeric(1))),
+    unlimited   = unlimited,
+    for_sale    = vapply(plans, function(p) isTRUE(p$for_sale), logical(1)),
+    stringsAsFactors = FALSE)
+  body
+}
+
+#' Replace the publish token
+#'
+#' `POST /token/rotate` of the hosted API: the server issues a new token **once** and the old
+#' one stops working. The new token is returned invisibly and is not printed; keep it at once
+#' (for example in `.Renviron` or a keyring), because it cannot be read again.
+#'
+#' @inheritParams sdm_me
+#' @param set_env whether to put the new token in the environment variable `STACSDM_TOKEN` of
+#'   this session (in memory only), so the session keeps working
+#' @return the new token, invisibly
+#' @examples
+#' \dontrun{
+#' new_token <- sdm_token_rotate()
+#' }
+#' @export
+#' @concept publish
+sdm_token_rotate <- function(token = NULL, api = NULL, set_env = TRUE) {
+  stopifnot(is.logical(set_env), length(set_env) == 1)
+  token <- resolve_token(token)
+  resp  <- api_perform(api_request(paste0(resolve_api(api), "/token/rotate"), token, retries = 1) |> httr2::req_method("POST"), "Token rotation")
+  api_check(resp, "Token rotation")
+  new <- api_body(resp)$token
+  if (!is_string(new)) cli::cli_abort("Token rotation: the server returned no token.", class = "sdm_api_error", call = NULL)
+  if (set_env) Sys.setenv(STACSDM_TOKEN = new)
+  cli::cli_alert_info("The token was replaced and the old one no longer works. The new one is returned invisibly{if (set_env) ' and set as STACSDM_TOKEN for this session'}: store it now.")
+  invisible(new)
+}
+
 #' Submit a published Item for review
 #'
 #' `POST /review/<user>/<collection>/<item>` of the hosted API.
 #'
-#' @param user,collection,item the account, Collection id and Item id
+#' @param user,collection,item the account, Collection id and Item id. The server takes
+#'   `user` and `collection` as lower-case slugs (letters, digits, `_ . -`, no `--`) and none of
+#'   the three may be `v` and digits alone; other names are refused before anything is sent.
 #' @param note optional note to the reviewer
 #' @inheritParams sdm_me
 #' @return the response body as a list, invisibly
@@ -161,8 +319,9 @@ sdm_check_quota <- function(bytes, used = 0, quota = FREE_QUOTA_BYTES, max_item 
 #' @concept publish
 sdm_submit_review <- function(user, collection, item, note = NULL, token = NULL, api = NULL) {
   stopifnot(is_string(user), is_string(collection), is_string(item))
+  check_hosted_names(user, collection, item)
   token <- resolve_token(token)
-  url   <- sprintf("%s/review/%s/%s/%s", resolve_api(api), sdm_slug(user), sdm_slug(collection), item)
+  url   <- sprintf("%s/review/%s/%s/%s", resolve_api(api), user, collection, item)
   req   <- api_request(url, token) |>
     httr2::req_method("POST") |>
     httr2::req_body_json(compact(list(note = note)), auto_unbox = TRUE)
@@ -185,8 +344,9 @@ sdm_submit_review <- function(user, collection, item, note = NULL, token = NULL,
 #' @concept publish
 sdm_unpublish <- function(user, collection, item, token = NULL, api = NULL) {
   stopifnot(is_string(user), is_string(collection), is_string(item))
+  check_hosted_names(user, collection, item)
   token <- resolve_token(token)
-  url   <- sprintf("%s/collections/%s/%s/items/%s", resolve_api(api), sdm_slug(user), sdm_slug(collection), item)
+  url   <- sprintf("%s/collections/%s/%s/items/%s", resolve_api(api), user, collection, item)
   resp  <- api_perform(api_request(url, token) |> httr2::req_method("DELETE"), "Removal")
   api_check(resp, "Removal")
   invisible(api_body(resp))
@@ -207,7 +367,7 @@ sdm_unpublish <- function(user, collection, item, token = NULL, api = NULL) {
 #' @export
 #' @concept publish
 sdm_ping_harvester <- function(node, token = NULL, api = NULL) {
-  stopifnot(is_string(node))
+  stopifnot(is_string(node), grepl("^[A-Za-z0-9][A-Za-z0-9_.-]*$", node))
   url  <- sprintf("%s/harvest/%s", resolve_api(api), node)
   resp <- api_perform(api_request(url, resolve_token(token, required = FALSE)) |> httr2::req_method("POST"), "Harvest request")
   api_check(resp, "Harvest request")
@@ -262,9 +422,13 @@ item_files <- function(it) {
 #' - **a STAC API** (`target` is its `https://` address): Collections and Items are created or
 #'   updated through the transaction extension. An API stores metadata, not files: publish the
 #'   files to a folder first and give its address as `base_url`.
-#' - **the hosted Ocean Metrics publish API** (`target = "hosted"`): each Item is sent with its
-#'   asset files in one request. The quota of the account is checked before anything is
-#'   uploaded.
+#' - **the hosted Ocean Metrics publish API** (`target = "hosted"`): each Item is sent in one
+#'   request with the descriptive fields of its Collection and its asset files. Before anything
+#'   is uploaded the names, the kinds of file and the quota of the account are checked: the
+#'   server stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV (not `.rds` or other
+#'   files), counts the Item document and its files against the quota, and takes Collection ids
+#'   that are lower-case slugs. An asset with an `https://` href stays where it is: it is not
+#'   uploaded and costs no quota.
 #'
 #' Whatever the target, the catalog is validated first and nothing is sent when it has errors.
 #'
@@ -334,9 +498,12 @@ published <- function(target, kind, items, ...) {
   structure(list(target = target, kind = kind, items = items, ...), class = "sdm_published")
 }
 
-items_frame <- function(tree, href = function(cl, it) NA_character_) {
+# one row per item; bytes are those of its local asset files, plus the item document itself
+# when `item_json` (the hosted api stores and counts both)
+items_frame <- function(tree, href = function(cl, it) NA_character_, item_json = FALSE) {
   rows <- unlist(lapply(tree, function(cl) lapply(cl$items, function(it) {
-    data.frame(collection = cl$id, id = it$id, bytes = sum(file.size(item_files(it))), href = href(cl, it), stringsAsFactors = FALSE)
+    bytes <- sum(file.size(item_files(it))) + if (item_json) file.size(it$path) else 0
+    data.frame(collection = cl$id, id = it$id, bytes = bytes, href = href(cl, it), stringsAsFactors = FALSE)
   })), recursive = FALSE)
   if (length(rows)) do.call(rbind, rows) else data.frame(collection = character(), id = character(), bytes = numeric(), href = character())
 }
@@ -468,36 +635,49 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
   dir   <- normalizePath(dir)
   api   <- resolve_api(api)
   tree  <- catalog_tree(dir, collection)
-  items <- items_frame(tree)
+  items <- items_frame(tree, item_json = TRUE)
   if (!nrow(items)) cli::cli_abort("No Item to publish under {.path {dir}}.", call = NULL)
+  # everything that can be checked here is checked before the first request
+  for (cl in tree) {
+    for (it in cl$items) {
+      check_hosted_names(collection = cl$id, item = it$id)
+      check_hosted_assets(it, item_files(it))
+    }
+  }
 
   me <- NULL
   if (!dry_run) {
     token <- resolve_token(token)
     me    <- sdm_me(token, api)
+    check_hosted_names(user = me$user)
   }
+  # `unlimited` is authoritative: quota_bytes of such an account is only a very large number
   quota <- sdm_check_quota(
     bytes        = sum(items$bytes),
     used         = as.numeric(me$used_bytes %||% 0),
-    quota        = as.numeric(me$quota_bytes %||% FREE_QUOTA_BYTES),
+    quota        = if (isTRUE(me$unlimited)) Inf else as.numeric(me$quota_bytes %||% FREE_QUOTA_BYTES),
     max_item     = if (!is.null(me$max_item_bytes)) as.numeric(me$max_item_bytes),
     largest_item = max(items$bytes))
-  if (!quota$ok) {
-    cli::cli_abort(c(quota$message, "i" = "Nothing was uploaded."),
-                   class = c("sdm_quota_exceeded", "sdm_api_error"), quota = quota, call = NULL)
+  if (!quota$ok && isTRUE(getOption("stacsdm4r.quota_check", TRUE))) {
+    cli::cli_abort(c(
+      quota$message, "i" = "Nothing was uploaded.",
+      "i" = "An Item that replaces a published one is counted in full here, although the server first releases the bytes it replaces: set {.code options(stacsdm4r.quota_check = FALSE)} to leave the check to the server."),
+      class = c("sdm_quota_exceeded", "sdm_api_error"), quota = quota, call = NULL)
   }
   if (dry_run) return(published("hosted", "hosted", items, dry_run = TRUE, quota = quota))
 
-  user      <- sdm_slug(me$user)
+  user      <- me$user
   responses <- list()
   for (cl in tree) {
     for (it in cl$items) {
-      url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, sdm_slug(cl$id), it$id)
+      url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, cl$id, it$id)
       files <- item_files(it)
+      # the item first, then the descriptive fields of its collection, then one part per file
       parts <- c(
         list(item = curl::form_file(it$path, type = "application/geo+json")),
+        if (file.size(cl$path) <= HOSTED_COLLECTION_MAX_BYTES) list(collection = curl::form_file(cl$path, type = "application/json")),
         stats::setNames(lapply(names(files), function(k) {
-          curl::form_file(files[[k]], type = it$doc$assets[[k]]$type %||% "application/octet-stream")
+          curl::form_file(files[[k]], type = it$doc$assets[[k]]$type)
         }), paste0("asset:", names(files))))
       req  <- do.call(httr2::req_body_multipart, c(list(api_request(url, token) |> httr2::req_method("PUT")), parts))
       resp <- api_perform(req, sprintf("Upload of %s", it$id))
@@ -511,9 +691,11 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
   if (!is.null(harvest)) sdm_ping_harvester(harvest, token = token, api = api)
   last <- responses[[length(responses)]]
   if (!is.null(last$used_bytes)) {
+    unlimited       <- isTRUE(last$unlimited) || isTRUE(me$unlimited)
     quota$used      <- as.numeric(last$used_bytes)
-    quota$remaining <- as.numeric(last$quota_bytes %||% quota$quota) - quota$used
-    quota$message   <- sprintf("%s used of %s.", fmt_bytes(quota$used), fmt_bytes(as.numeric(last$quota_bytes %||% quota$quota)))
+    quota$quota     <- if (unlimited) Inf else as.numeric(last$quota_bytes %||% quota$quota)
+    quota$remaining <- quota$quota - quota$used
+    quota$message   <- if (unlimited) sprintf("%s used; the account has no quota.", fmt_bytes(quota$used)) else sprintf("%s used of %s.", fmt_bytes(quota$used), fmt_bytes(quota$quota))
   }
   published("hosted", "hosted", items, dry_run = FALSE, user = user, responses = responses, quota = quota)
 }
