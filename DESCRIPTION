@@ -1,0 +1,57 @@
+Package: stacsdm4r
+Title: Describe, Convert, Assemble, Validate and Publish Species Distribution Models as STAC
+Version: 0.1.0
+Authors@R: 
+    person("Ocean Metrics", email = "info@oceanmetrics.io", role = c("aut", "cre", "cph"))
+Description: Tools for the 'sdm' extension of the SpatioTemporal Asset Catalog
+    ('STAC') specification, which describes species distribution model outputs.
+    Builds the extension fields from plain arguments or from model objects,
+    converts surfaces to cloud-native files (Cloud-Optimized 'GeoTIFF',
+    'GeoParquet', 'PMTiles', keyed 'Parquet'), assembles 'STAC' Items,
+    Collections and Catalogs, validates them offline against the bundled JSON
+    Schemas, and publishes them to a folder, a 'STAC' API or the hosted
+    Ocean Metrics publish API.
+License: MIT + file LICENSE
+URL: https://github.com/oceanmetrics/stacsdm4r
+BugReports: https://github.com/oceanmetrics/stacsdm4r/issues
+Encoding: UTF-8
+Depends:
+    R (>= 4.1.0)
+Imports:
+    cli,
+    curl,
+    digest,
+    httr2 (>= 1.0.0),
+    jsonlite,
+    jsonvalidate (>= 1.3.0),
+    stats,
+    utils
+Suggests:
+    arrow,
+    ENMeval,
+    freestiler,
+    knitr,
+    maxnet,
+    mgcv,
+    rangeModelMetadata,
+    rmarkdown,
+    rstac,
+    sf,
+    terra,
+    testthat (>= 3.0.0),
+    webfakes,
+    withr
+Config/testthat/edition: 3
+Roxygen: list(markdown = TRUE)
+VignetteBuilder: knitr
+Config/roxygen2/version: 8.1.0
+Collate: 
+    'utils.R'
+    'assemble.R'
+    'convert.R'
+    'describe.R'
+    'diagnostics.R'
+    'odmap.R'
+    'publish.R'
+    'stacsdm4r-package.R'
+    'validate.R'

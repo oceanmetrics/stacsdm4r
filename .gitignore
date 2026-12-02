@@ -1,0 +1,9 @@
+.Rproj.user
+.Rhistory
+.RData
+.DS_Store
+docs/
+inst/doc
+*.Rcheck/
+*.tar.gz
+.claude/

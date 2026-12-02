@@ -1,0 +1,519 @@
+# hosted api: configuration ----
+
+# base url of the hosted publish api
+PUBLISH_API <- "https://publish.oceanmetrics.io/v1"
+
+# quota of the free tier, used when the api does not report one
+FREE_QUOTA_BYTES <- 10 * 1024^2
+
+# api base url: the argument, then the env var STACSDM_API, then the default
+resolve_api <- function(api = NULL) {
+  if (is.null(api) || !nzchar(api)) api <- Sys.getenv("STACSDM_API", unset = PUBLISH_API)
+  if (!nzchar(api)) api <- PUBLISH_API
+  sub("/+$", "", api)
+}
+
+# bearer token: the argument, then the env var STACSDM_TOKEN. it lives only in memory: it is
+# never written to disk, never printed and never put in a condition message.
+resolve_token <- function(token = NULL, required = TRUE) {
+  if (is.null(token) || !nzchar(trimws(token))) token <- Sys.getenv("STACSDM_TOKEN", unset = "")
+  token <- trimws(token)
+  if (required && !nzchar(token)) {
+    cli::cli_abort(c(
+      "No publish token.",
+      "i" = "Pass {.arg token}, or set the environment variable {.envvar STACSDM_TOKEN}."),
+      class = c("sdm_api_missing_token", "sdm_api_error"), call = NULL)
+  }
+  token
+}
+
+# one request builder: user agent, bearer token (redacted by httr2 when printed), retries on
+# transient statuses, and no automatic error so that the json error body can be read
+api_request <- function(url, token = "", retries = 3) {
+  req <- httr2::request(url) |>
+    httr2::req_user_agent(user_agent()) |>
+    httr2::req_retry(
+      max_tries    = retries,
+      backoff      = function(i) getOption("stacsdm4r.backoff", 2^i),
+      is_transient = function(resp) httr2::resp_status(resp) %in% c(408, 429, 500, 502, 503, 504)) |>
+    httr2::req_error(is_error = function(resp) FALSE)
+  if (nzchar(token)) req <- httr2::req_auth_bearer_token(req, token)
+  req
+}
+
+# perform a request; a transport failure becomes an sdm_api_error without the request in it
+api_perform <- function(req, what) {
+  resp <- tryCatch(httr2::req_perform(req), error = function(e) e)
+  if (inherits(resp, "error")) {
+    cli::cli_abort("{what}: the server could not be reached ({class(resp)[1]}).",
+                   class = c("sdm_api_unreachable", "sdm_api_error"), call = NULL)
+  }
+  resp
+}
+
+api_body <- function(resp) {
+  tryCatch(httr2::resp_body_json(resp, simplifyVector = FALSE), error = function(e) list())
+}
+
+# stop on an error status with the api's own `{error, message, ...}` body in the condition:
+# class sdm_api_<error code>, and the fields status, error, body
+api_check <- function(resp, what) {
+  status <- httr2::resp_status(resp)
+  if (status < 300) return(invisible(resp))
+  body <- api_body(resp)
+  code <- if (is_string(body$error)) body$error else paste0("http_", status)
+  mb   <- function(b) if (is.null(b)) "?" else fmt_bytes(as.numeric(b))
+  detail <- switch(code,
+    quota_exceeded = c(
+      "x" = sprintf("Quota exceeded: %s used of %s.", mb(body$used_bytes), mb(body$quota_bytes)),
+      if (is_string(body$upgrade_url)) c("i" = sprintf("More room: %s", body$upgrade_url))),
+    too_large      = c("x" = "The upload is larger than the server accepts for one Item."),
+    invalid_item   = c(
+      "x" = "The server rejected the Item as invalid.",
+      stats::setNames(vapply(body$errors %||% list(), function(e) {
+        if (is.list(e)) paste(c(e$pointer, e$message), collapse = ": ") else as.character(e)
+      }, character(1)), rep("*", length(body$errors %||% list())))),
+    missing_token  = ,
+    invalid_token  = c("x" = "The token was not accepted.", "i" = "Check the environment variable STACSDM_TOKEN."),
+    character())
+  cli::cli_abort(
+    c("{what}: HTTP {status} ({code}){if (is_string(body$message)) paste0(': ', body$message) else ''}", detail),
+    class = c(paste0("sdm_api_", code), "sdm_api_error"), status = status, error = code, body = body, call = NULL)
+}
+
+# hosted api: calls ----
+
+#' The account behind a publish token
+#'
+#' `GET /me` of the hosted Ocean Metrics publish API.
+#'
+#' @param token bearer token; default the environment variable `STACSDM_TOKEN`. The token is
+#'   never written to disk or printed.
+#' @param api base URL of the API; default the environment variable `STACSDM_API`, then
+#'   `https://publish.oceanmetrics.io/v1`
+#' @return list with `user`, `name`, `tier`, `quota_bytes`, `used_bytes`, `items`,
+#'   `max_item_bytes`
+#' @examples
+#' \dontrun{
+#' me <- sdm_me()
+#' me$quota_bytes - me$used_bytes
+#' }
+#' @export
+#' @concept publish
+sdm_me <- function(token = NULL, api = NULL) {
+  token <- resolve_token(token)
+  resp  <- api_perform(api_request(paste0(resolve_api(api), "/me"), token), "Token check")
+  api_check(resp, "Token check")
+  api_body(resp)
+}
+
+#' Check an upload against the quota
+#'
+#' The check [sdm_publish()] makes before it uploads anything to the hosted API, so that an
+#' upload that cannot fit is refused at once and with a clear message.
+#'
+#' @param bytes size of the upload in bytes: the sum of the asset files
+#' @param used bytes already stored for the account (`used_bytes` of [sdm_me()])
+#' @param quota quota of the account in bytes (`quota_bytes` of [sdm_me()]); the free tier has
+#'   10 MB
+#' @param max_item largest single Item the server accepts (`max_item_bytes`), with
+#'   `largest_item` the largest one about to be sent
+#' @param largest_item see `max_item`
+#' @return list with `ok`, `bytes`, `used`, `quota`, `remaining` (after the upload) and `message`
+#' @examples
+#' sdm_check_quota(4 * 1024^2, used = 3 * 1024^2)$message
+#' sdm_check_quota(8 * 1024^2, used = 3 * 1024^2)$ok
+#' @export
+#' @concept publish
+sdm_check_quota <- function(bytes, used = 0, quota = FREE_QUOTA_BYTES, max_item = NULL, largest_item = bytes) {
+  stopifnot(is.numeric(bytes), length(bytes) == 1, bytes >= 0, is.numeric(used), length(used) == 1, used >= 0,
+            is.numeric(quota), length(quota) == 1, quota >= 0)
+  remaining <- quota - used - bytes
+  ok        <- remaining >= 0
+  msg <- if (ok) {
+    sprintf("Upload of %s fits the quota (%s used of %s; %s left after).",
+            fmt_bytes(bytes), fmt_bytes(used), fmt_bytes(quota), fmt_bytes(remaining))
+  } else {
+    sprintf("Upload of %s exceeds the quota (%s used of %s; over by %s).",
+            fmt_bytes(bytes), fmt_bytes(used), fmt_bytes(quota), fmt_bytes(-remaining))
+  }
+  if (ok && !is.null(max_item) && largest_item > max_item) {
+    ok  <- FALSE
+    msg <- sprintf("An Item of %s is larger than the %s the server accepts for one Item.",
+                   fmt_bytes(largest_item), fmt_bytes(max_item))
+  }
+  list(ok = ok, bytes = bytes, used = used, quota = quota, remaining = remaining, message = msg)
+}
+
+#' Submit a published Item for review
+#'
+#' `POST /review/<user>/<collection>/<item>` of the hosted API.
+#'
+#' @param user,collection,item the account, Collection id and Item id
+#' @param note optional note to the reviewer
+#' @inheritParams sdm_me
+#' @return the response body as a list, invisibly
+#' @examples
+#' \dontrun{
+#' sdm_submit_review("example", "ranges", "example-gadus_morhua", note = "First version.")
+#' }
+#' @export
+#' @concept publish
+sdm_submit_review <- function(user, collection, item, note = NULL, token = NULL, api = NULL) {
+  stopifnot(is_string(user), is_string(collection), is_string(item))
+  token <- resolve_token(token)
+  url   <- sprintf("%s/review/%s/%s/%s", resolve_api(api), sdm_slug(user), sdm_slug(collection), item)
+  req   <- api_request(url, token) |>
+    httr2::req_method("POST") |>
+    httr2::req_body_json(compact(list(note = note)), auto_unbox = TRUE)
+  resp  <- api_perform(req, "Review submission")
+  api_check(resp, "Review submission")
+  invisible(api_body(resp))
+}
+
+#' Remove a published Item
+#'
+#' `DELETE /collections/<user>/<collection>/items/<item>` of the hosted API.
+#'
+#' @inheritParams sdm_submit_review
+#' @return the response body as a list, invisibly
+#' @examples
+#' \dontrun{
+#' sdm_unpublish("example", "ranges", "example-gadus_morhua")
+#' }
+#' @export
+#' @concept publish
+sdm_unpublish <- function(user, collection, item, token = NULL, api = NULL) {
+  stopifnot(is_string(user), is_string(collection), is_string(item))
+  token <- resolve_token(token)
+  url   <- sprintf("%s/collections/%s/%s/items/%s", resolve_api(api), sdm_slug(user), sdm_slug(collection), item)
+  resp  <- api_perform(api_request(url, token) |> httr2::req_method("DELETE"), "Removal")
+  api_check(resp, "Removal")
+  invisible(api_body(resp))
+}
+
+#' Ask the community harvester to read a node now
+#'
+#' `POST /harvest/<node>` of the hosted API. The harvester polls every registered node on its
+#' own schedule; this asks for a read right after a publication.
+#'
+#' @param node id of the node in the registry
+#' @inheritParams sdm_me
+#' @return `TRUE` invisibly when the request was accepted
+#' @examples
+#' \dontrun{
+#' sdm_ping_harvester("example-node")
+#' }
+#' @export
+#' @concept publish
+sdm_ping_harvester <- function(node, token = NULL, api = NULL) {
+  stopifnot(is_string(node))
+  url  <- sprintf("%s/harvest/%s", resolve_api(api), node)
+  resp <- api_perform(api_request(url, resolve_token(token, required = FALSE)) |> httr2::req_method("POST"), "Harvest request")
+  api_check(resp, "Harvest request")
+  invisible(TRUE)
+}
+
+# what is in a static catalog folder ----
+
+# collections of a static catalog and their items: list(id, path, doc, items = list(list(id, path, doc)))
+catalog_tree <- function(dir, collection = NULL) {
+  files <- stac_files(dir)
+  docs  <- lapply(files, function(f) jsonlite::fromJSON(f, simplifyVector = FALSE))
+  type  <- vapply(docs, function(d) d$type, character(1))
+  colls <- lapply(which(type == "Collection"), function(i) list(id = docs[[i]]$id, path = files[i], doc = docs[[i]]))
+  if (!is.null(collection)) {
+    colls <- Filter(function(cl) cl$id %in% collection, colls)
+    if (!length(colls)) cli::cli_abort("No Collection {.val {collection}} under {.path {dir}}.", call = NULL)
+  }
+  items <- lapply(which(type == "Feature"), function(i) list(id = docs[[i]]$id, path = files[i], doc = docs[[i]], collection = docs[[i]]$collection))
+  lapply(colls, function(cl) {
+    under    <- vapply(items, function(it) startsWith(it$path, paste0(dirname(cl$path), "/")), logical(1))
+    cl$items <- items[under & vapply(items, function(it) is.null(it$collection) || identical(it$collection, cl$id), logical(1))]
+    cl
+  })
+}
+
+# local files behind the assets of an item: named by asset key; relative hrefs are resolved
+# against the item file, remote hrefs are left out
+item_files <- function(it) {
+  out <- character()
+  for (k in names(it$doc$assets)) {
+    href <- it$doc$assets[[k]]$href
+    if (!is_string(href) || grepl("^[A-Za-z][A-Za-z0-9+.-]*://", href)) next
+    path <- resolve_href(href, it$path)
+    if (!file.exists(path)) stop(sprintf("asset '%s' of Item '%s': file not found: %s", k, it$id, href), call. = FALSE)
+    out[[k]] <- path
+  }
+  out
+}
+
+# publish ----
+
+#' Publish a static catalog
+#'
+#' One function for three kinds of target:
+#'
+#' - **a folder** (`target` is a path, or an `s3://` address): the catalog is copied there as
+#'   static files. With `base_url` (the address the folder is served from) every document gets
+#'   an absolute `self` link and its asset hrefs are made absolute, so a harvested copy still
+#'   finds the files; the item index is rewritten to match. An `s3://` target is staged in a
+#'   temporary folder and synchronised with the `aws` program.
+#' - **a STAC API** (`target` is its `https://` address): Collections and Items are created or
+#'   updated through the transaction extension. An API stores metadata, not files: publish the
+#'   files to a folder first and give its address as `base_url`.
+#' - **the hosted Ocean Metrics publish API** (`target = "hosted"`): each Item is sent with its
+#'   asset files in one request. The quota of the account is checked before anything is
+#'   uploaded.
+#'
+#' Whatever the target, the catalog is validated first and nothing is sent when it has errors.
+#'
+#' @param dir folder holding the static catalog, as [sdm_write_catalog()] writes it
+#' @param target `"hosted"`, the address of a STAC API, a folder, or an `s3://` address
+#' @param base_url address the files are (or will be) served from
+#' @param collection ids of the Collections to publish; default all
+#' @param token bearer token. For `"hosted"` the default is the environment variable
+#'   `STACSDM_TOKEN`; for a STAC API a token is only sent when given here. Never printed.
+#' @param api base URL of the hosted API; see [sdm_me()]
+#' @param review for `"hosted"`: also submit every Item for review ([sdm_submit_review()]);
+#'   `note` goes with it
+#' @param note see `review`
+#' @param harvest for `"hosted"`: id of a registered node to ping afterwards
+#'   ([sdm_ping_harvester()])
+#' @param validate whether to validate the catalog first
+#' @param dry_run do everything except writing to the target: returns what would be sent
+#' @return list of class `sdm_published` with `target`, `kind` (`"static"`, `"api"` or
+#'   `"hosted"`), `items` (data frame with `collection`, `id`, `bytes`, `href`), and for
+#'   `"hosted"` the `responses` of the server and the `quota` check
+#' @examples
+#' item <- sdm_item("example-gadus_morhua",
+#'   sdm_props("probability", "gam", "Example Marine Institute", taxon = "Gadus morhua"),
+#'   list(data = sdm_asset("https://example.org/sdm/gadus_morhua.tif")),
+#'   bbox = c(-71, 40, -65, 45), datetime = "2019-01-01")
+#' src <- file.path(tempdir(), "catalog-src")
+#' sdm_write_catalog(src, sdm_collection("example", "Example surfaces", list(item)), list(item),
+#'   index = FALSE)
+#' out <- sdm_publish(src, file.path(tempdir(), "catalog-www"), base_url = "https://example.org/stac")
+#' out$items
+#' @export
+#' @concept publish
+sdm_publish <- function(dir, target = "hosted", base_url = NULL, collection = NULL, token = NULL,
+                        api = NULL, review = FALSE, note = NULL, harvest = NULL, validate = TRUE,
+                        dry_run = FALSE) {
+  stopifnot(is_string(dir), dir.exists(dir), is_string(target), is.null(base_url) || is_url(base_url),
+            is.logical(review), length(review) == 1, is.logical(dry_run), length(dry_run) == 1)
+  if (validate) {
+    v <- sdm_validate(dir, advice = FALSE)
+    if (!v$ok) {
+      cli::cli_abort(c(
+        "The catalog is not valid; nothing was published.",
+        stats::setNames(paste0(v$errors$file, " ", v$errors$pointer, ": ", v$errors$message), rep("x", nrow(v$errors)))),
+        class = "sdm_invalid", call = NULL)
+    }
+  }
+  if (identical(target, "hosted")) {
+    publish_hosted(dir, collection, token, api, review, note, harvest, dry_run)
+  } else if (is_url(target)) {
+    publish_api(dir, target, base_url, collection, token, dry_run)
+  } else {
+    publish_static(dir, target, base_url, dry_run)
+  }
+}
+
+#' @export
+print.sdm_published <- function(x, ...) {
+  cli::cli_alert_success("{if (isTRUE(x$dry_run)) 'Dry run: would publish' else 'Published'} {nrow(x$items)} Item{?s} to {.val {x$target}} ({x$kind})")
+  for (i in seq_len(nrow(x$items))) {
+    cli::cli_bullets(c("*" = "{x$items$collection[i]} / {x$items$id[i]} ({fmt_bytes(x$items$bytes[i])}){if (!is.na(x$items$href[i])) paste0(': ', x$items$href[i]) else ''}"))
+  }
+  if (!is.null(x$quota)) cli::cli_text(x$quota$message)
+  invisible(x)
+}
+
+published <- function(target, kind, items, ...) {
+  structure(list(target = target, kind = kind, items = items, ...), class = "sdm_published")
+}
+
+items_frame <- function(tree, href = function(cl, it) NA_character_) {
+  rows <- unlist(lapply(tree, function(cl) lapply(cl$items, function(it) {
+    data.frame(collection = cl$id, id = it$id, bytes = sum(file.size(item_files(it))), href = href(cl, it), stringsAsFactors = FALSE)
+  })), recursive = FALSE)
+  if (length(rows)) do.call(rbind, rows) else data.frame(collection = character(), id = character(), bytes = numeric(), href = character())
+}
+
+# target: a folder ----
+
+# make the hrefs of one document absolute for the address it is served from
+absolute_hrefs <- function(doc, url) {
+  abs <- function(href) if (is_string(href) && !grepl("^[A-Za-z][A-Za-z0-9+.-]*://", href)) resolve_href(href, url) else href
+  for (k in names(doc$assets)) doc$assets[[k]]$href <- abs(doc$assets[[k]]$href)
+  structural <- c("root", "parent", "child", "item", "collection", "items")
+  links <- Filter(function(l) !identical(l$rel, "self"), doc$links %||% list())
+  links <- lapply(links, function(l) {
+    if (!isTRUE(l$rel %in% structural)) l$href <- abs(l$href)
+    l
+  })
+  type <- if (identical(doc$type, "Feature")) "application/geo+json" else "application/json"
+  doc$links <- c(list(list(rel = "self", href = url, type = type)), links)
+  doc
+}
+
+publish_static <- function(dir, target, base_url = NULL, dry_run = FALSE) {
+  dir    <- normalizePath(dir)
+  remote <- grepl("^s3://", target)
+  dest   <- if (remote) tempfile("sdm_stage_") else target
+  tree   <- catalog_tree(dir)
+  base   <- if (!is.null(base_url)) sub("/+$", "", base_url)
+  rel    <- function(path) substring(path, nchar(dir) + 2)
+  items  <- items_frame(tree, function(cl, it) if (is.null(base)) rel(it$path) else paste0(base, "/", rel(it$path)))
+  sync   <- if (remote) c("s3", "sync", shQuote(dest), shQuote(sub("/+$", "", target)), "--only-show-errors")
+  if (dry_run) return(published(target, "static", items, dry_run = TRUE, command = if (remote) paste("aws", paste(sync, collapse = " "))))
+
+  dir.create(dest, recursive = TRUE, showWarnings = FALSE)
+  dest  <- normalizePath(dest)
+  files <- list.files(dir, recursive = TRUE, all.files = FALSE)
+  for (f in files) {
+    dir.create(dirname(file.path(dest, f)), recursive = TRUE, showWarnings = FALSE)
+    file.copy(file.path(dir, f), file.path(dest, f), overwrite = TRUE)
+  }
+  if (!is.null(base)) {
+    for (f in stac_files(dest)) {
+      doc <- jsonlite::fromJSON(f, simplifyVector = FALSE)
+      sdm_write(absolute_hrefs(doc, paste0(base, "/", substring(f, nchar(dest) + 2))), f)
+    }
+    # the item index holds copies of the items: rewrite it from the rewritten items
+    for (cl in catalog_tree(dest)) {
+      idx <- file.path(dirname(cl$path), "items.parquet")
+      if (!file.exists(idx) || !length(cl$items) || !requireNamespace("arrow", quietly = TRUE)) next
+      sdm_item_index(lapply(cl$items, `[[`, "doc"), idx)
+      doc <- cl$doc
+      if (!is.null(doc$assets[["items"]])) {
+        doc$assets[["items"]][["file:size"]]     <- file.size(idx)
+        doc$assets[["items"]][["file:checksum"]] <- sdm_checksum(idx)
+        sdm_write(doc, cl$path)
+      }
+    }
+  }
+  if (remote) {
+    if (!nzchar(Sys.which("aws"))) {
+      cli::cli_abort(c(
+        "The {.strong aws} program is needed to publish to {.val {target}} and is not on the PATH.",
+        "i" = "The staged catalog is in {.path {dest}}: synchronise it with any tool, or publish to a folder."),
+        class = "sdm_missing_tool", call = NULL)
+    }
+    status <- system2(Sys.which("aws"), sync)
+    if (!identical(status, 0L)) stop("aws s3 sync failed with status ", status, ".", call. = FALSE)
+  }
+  published(target, "static", items, dry_run = FALSE)
+}
+
+# target: a stac api (transaction extension) ----
+
+publish_api <- function(dir, target, base_url = NULL, collection = NULL, token = NULL, dry_run = FALSE) {
+  dir    <- normalizePath(dir)
+  root   <- sub("/+$", "", target)
+  token  <- if (is.null(token)) "" else trimws(token)
+  tree   <- catalog_tree(dir, collection)
+  base   <- if (!is.null(base_url)) sub("/+$", "", base_url)
+  rel    <- function(path) substring(path, nchar(dir) + 2)
+  # an api generates its own structural links and stores no files
+  for_api <- function(doc, path) {
+    if (!is.null(base)) doc <- absolute_hrefs(doc, paste0(base, "/", rel(path)))
+    doc$links <- Filter(function(l) !isTRUE(l$rel %in% c("self", "root", "parent", "child", "item", "collection", "items")), doc$links %||% list())
+    relative  <- names(doc$assets)[vapply(doc$assets, function(a) !grepl("^[A-Za-z][A-Za-z0-9+.-]*://", a$href %||% ""), logical(1))]
+    if (length(relative)) {
+      cli::cli_abort(c(
+        "{.val {doc$id}}: asset{?s} {.val {relative}} {?has/have} a relative href.",
+        "i" = "A STAC API stores metadata only: publish the files to a folder first and give its address as {.arg base_url}."),
+        class = "sdm_relative_href", call = NULL)
+    }
+    doc
+  }
+  send <- function(method, url, doc) {
+    req <- api_request(url, token) |>
+      httr2::req_method(method) |>
+      httr2::req_headers(`Content-Type` = "application/json") |>
+      httr2::req_body_raw(sdm_to_json(doc, pretty = FALSE), type = "application/json")
+    api_perform(req, sprintf("%s %s", method, doc$id))
+  }
+  prepared <- lapply(tree, function(cl) {
+    cl$doc   <- for_api(cl$doc, cl$path)
+    cl$items <- lapply(cl$items, function(it) {
+      it$doc <- for_api(it$doc, it$path)
+      it
+    })
+    cl
+  })
+  items <- items_frame(tree, function(cl, it) sprintf("%s/collections/%s/items/%s", root, cl$id, it$id))
+  if (dry_run) return(published(target, "api", items, dry_run = TRUE))
+
+  for (cl in prepared) {
+    url_coll <- sprintf("%s/collections/%s", root, cl$id)
+    exists   <- httr2::resp_status(api_perform(api_request(url_coll, token), "Collection lookup")) == 200
+    resp     <- if (exists) send("PUT", url_coll, cl$doc) else send("POST", sprintf("%s/collections", root), cl$doc)
+    api_check(resp, sprintf("Collection %s", cl$id))
+    for (it in cl$items) {
+      resp <- send("POST", paste0(url_coll, "/items"), it$doc)
+      if (httr2::resp_status(resp) == 409) resp <- send("PUT", sprintf("%s/items/%s", url_coll, it$id), it$doc)
+      api_check(resp, sprintf("Item %s", it$id))
+    }
+  }
+  published(target, "api", items, dry_run = FALSE)
+}
+
+# target: the hosted publish api ----
+
+publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, review = FALSE,
+                           note = NULL, harvest = NULL, dry_run = FALSE) {
+  dir   <- normalizePath(dir)
+  api   <- resolve_api(api)
+  tree  <- catalog_tree(dir, collection)
+  items <- items_frame(tree)
+  if (!nrow(items)) cli::cli_abort("No Item to publish under {.path {dir}}.", call = NULL)
+
+  me <- NULL
+  if (!dry_run) {
+    token <- resolve_token(token)
+    me    <- sdm_me(token, api)
+  }
+  quota <- sdm_check_quota(
+    bytes        = sum(items$bytes),
+    used         = as.numeric(me$used_bytes %||% 0),
+    quota        = as.numeric(me$quota_bytes %||% FREE_QUOTA_BYTES),
+    max_item     = if (!is.null(me$max_item_bytes)) as.numeric(me$max_item_bytes),
+    largest_item = max(items$bytes))
+  if (!quota$ok) {
+    cli::cli_abort(c(quota$message, "i" = "Nothing was uploaded."),
+                   class = c("sdm_quota_exceeded", "sdm_api_error"), quota = quota, call = NULL)
+  }
+  if (dry_run) return(published("hosted", "hosted", items, dry_run = TRUE, quota = quota))
+
+  user      <- sdm_slug(me$user)
+  responses <- list()
+  for (cl in tree) {
+    for (it in cl$items) {
+      url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, sdm_slug(cl$id), it$id)
+      files <- item_files(it)
+      parts <- c(
+        list(item = curl::form_file(it$path, type = "application/geo+json")),
+        stats::setNames(lapply(names(files), function(k) {
+          curl::form_file(files[[k]], type = it$doc$assets[[k]]$type %||% "application/octet-stream")
+        }), paste0("asset:", names(files))))
+      req  <- do.call(httr2::req_body_multipart, c(list(api_request(url, token) |> httr2::req_method("PUT")), parts))
+      resp <- api_perform(req, sprintf("Upload of %s", it$id))
+      api_check(resp, sprintf("Upload of %s", it$id))
+      body <- api_body(resp)
+      responses[[it$id]] <- body
+      items$href[items$collection == cl$id & items$id == it$id] <- body$links$item %||% NA_character_
+      if (review) sdm_submit_review(user, cl$id, it$id, note = note, token = token, api = api)
+    }
+  }
+  if (!is.null(harvest)) sdm_ping_harvester(harvest, token = token, api = api)
+  last <- responses[[length(responses)]]
+  if (!is.null(last$used_bytes)) {
+    quota$used      <- as.numeric(last$used_bytes)
+    quota$remaining <- as.numeric(last$quota_bytes %||% quota$quota) - quota$used
+    quota$message   <- sprintf("%s used of %s.", fmt_bytes(quota$used), fmt_bytes(as.numeric(last$quota_bytes %||% quota$quota)))
+  }
+  published("hosted", "hosted", items, dry_run = FALSE, user = user, responses = responses, quota = quota)
+}
