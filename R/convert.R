@@ -163,7 +163,8 @@ table_columns <- function(path, descriptions = NULL) {
 #' full-resolution polygons as GeoParquet with the geometry in EPSG:4326 for analysis, and a
 #' PMTiles archive of vector tiles for display.
 #'
-#' GeoParquet is written with `sf` and `arrow` (geometry as WKB, GeoParquet 1.1 metadata; the
+#' GeoParquet is written with `sf` and `arrow` (geometry as WKB, GeoParquet 1.1 metadata with a
+#' `bbox` covering column, so readers can skip row groups; the
 #' coordinate reference system is left out of the metadata, which by the GeoParquet
 #' specification means longitude and latitude on WGS 84). PMTiles needs the program
 #' `tippecanoe` on the `PATH`, or the `freestiler` package.
@@ -201,12 +202,19 @@ sdm_polygons <- function(x, dir, name = "polygons", layer = name, pmtiles = TRUE
   # geoparquet ----
   bb   <- as.numeric(sf::st_bbox(x))
   df   <- as.data.frame(sf::st_drop_geometry(x), stringsAsFactors = FALSE)
-  cols <- c(as.list(df), stats::setNames(list(arrow::Array$create(unclass(sf::st_as_binary(sf::st_geometry(x))), type = arrow::binary())), geom))
+  if ("bbox" %in% names(df)) stop("`x` has a column named bbox, which GeoParquet reserves for the bounds of each row.", call. = FALSE)
+  each <- do.call(rbind, lapply(sf::st_geometry(x), function(g) as.numeric(sf::st_bbox(g))))
+  bbox_type <- arrow::struct(xmin = arrow::float64(), ymin = arrow::float64(), xmax = arrow::float64(), ymax = arrow::float64())
+  cols <- c(
+    as.list(df),
+    list(bbox = arrow::Array$create(data.frame(xmin = each[, 1], ymin = each[, 2], xmax = each[, 3], ymax = each[, 4]), type = bbox_type)),
+    stats::setNames(list(arrow::Array$create(unclass(sf::st_as_binary(sf::st_geometry(x))), type = arrow::binary())), geom))
   tbl  <- do.call(arrow::Table$create, cols)
   geo  <- list(version = "1.1.0", primary_column = geom, columns = stats::setNames(list(list(
     encoding       = "WKB",
     geometry_types = as.list(unique(geometry_type_names(x))),
-    bbox           = bb)), geom))
+    bbox           = bb,
+    covering       = BBOX_COVERING)), geom))
   tbl  <- tbl$ReplaceSchemaMetadata(c(tbl$metadata, list(geo = as.character(jsonlite::toJSON(geo, auto_unbox = TRUE, digits = NA)))))
   path_pq <- file.path(dir, paste0(name, ".parquet"))
   arrow::write_parquet(tbl, path_pq)

@@ -187,7 +187,11 @@ length_errors <- function(bundle) {
 #'   exists, a remote one answers an HTTP range request; a Cloud-Optimized GeoTIFF, a Parquet
 #'   file or a PMTiles archive has the layout its media type promises; `file:checksum` and
 #'   `file:size` match the bytes. A directory holding a static catalog is checked file by file,
-#'   and by Portolan's `rashid` validator as well when that program is on the `PATH`.
+#'   and by Portolan's `rashid` validator as well when that program is on the `PATH`: its
+#'   findings on STAC structure, checksum, size, format, COG validity and range requests count
+#'   as errors, its other findings on the data and the host as advice, and the rules of
+#'   Portolan's own metadata profile are left out. The rule id (`PTL-...`), JSON pointer and fix
+#'   hint of each finding are kept.
 #'
 #' Advice never changes the verdict. It lists recommended things that are missing: diagnostics
 #' (response curves, variable importance, an evaluation curve), the partition of each metric,
@@ -599,6 +603,7 @@ check_assets <- function(doc, source = NULL, base_url = NULL, checksum = TRUE, m
   err <- function(rule, pointer, message, hint = NA_character_) errors[[length(errors) + 1]] <<- finding(pointer, message, rule, hint)
   tip <- function(rule, pointer, message, hint = NA_character_) tips[[length(tips) + 1]] <<- finding(pointer, message, rule, hint)
   assets <- if (is.list(doc$assets)) doc$assets else list()
+  not_probed <- character()
 
   for (k in names(assets)) {
     a  <- assets[[k]]
@@ -649,8 +654,7 @@ check_assets <- function(doc, source = NULL, base_url = NULL, checksum = TRUE, m
         }
       }
     } else {
-      tip("http-not-probed", paste0(at, "/href"), "a local file: range requests are not checked until it is hosted",
-          "pass base_url to probe the server it will be served from")
+      not_probed <- c(not_probed, k)
     }
     # size and checksum against the metadata ----
     declared <- a[["file:size"]]
@@ -679,6 +683,12 @@ check_assets <- function(doc, source = NULL, base_url = NULL, checksum = TRUE, m
         if (is.null(local)) unlink(path)
       }
     }
+  }
+  if (length(not_probed)) {
+    tip("http-not-probed", "/assets",
+        sprintf("local file%s (%s): range requests are not checked until the files are hosted",
+                if (length(not_probed) > 1) "s" else "", paste(not_probed, collapse = ", ")),
+        "pass base_url to probe the server they will be served from")
   }
   list(errors = if (length(errors)) do.call(rbind, errors) else no_findings(),
        advice = if (length(tips)) do.call(rbind, tips) else no_findings())
@@ -847,10 +857,17 @@ download_tmp <- function(url, timeout = 600) {
 
 # conformant: rashid ----
 
-# run portolan's rashid on a catalog directory and map its findings to the package's shape:
-# severity error -> errors, anything else -> advice; rule id, json pointer and fix hint are kept.
-# rules about portolan's own metadata profile are dropped: a stac-sdm catalog is not a portolan
-# catalog.
+# rashid rules that are part of the level `conformant` as this package defines it: the document
+# is structurally valid stac, the bytes match checksum, size and declared format, a geotiff is a
+# valid cog with overviews, the file agrees with its metadata, and the host answers range
+# requests. every other kept finding (embedded band statistics, row-group statistics, tile
+# size, geoparquet version, cors, ...) is passed on as advice.
+RASHID_ERRORS <- c("PTL-STR-001", "PTL-DAT-001", "PTL-DAT-002", "PTL-DAT-003", "PTL-DAT-004",
+                   "PTL-DAT-005", "PTL-DAT-011", "PTL-LIV-001", "PTL-LIV-002")
+
+# run portolan's rashid on a catalog directory and map its findings to the package's shape; rule
+# id, json pointer and fix hint are kept. rules of portolan's own metadata profile are dropped:
+# a stac-sdm catalog is not a portolan catalog.
 rashid_findings <- function(dir, live_base_url = NULL, exe = Sys.which("rashid")) {
   args <- c("check", "--json", "--all", "--no-schema")
   if (!is.null(live_base_url)) args <- c(args, "--live", "--live-base-url", live_base_url)
@@ -890,14 +907,17 @@ map_rashid <- function(report) {
   rows <- compact(rows)
   if (!length(rows)) return(list(errors = empty, advice = empty))
   all    <- do.call(rbind, rows)
-  is_err <- all$severity %in% c("error", "fatal", "critical")
+  is_err <- all$severity %in% c("error", "fatal", "critical") & all$rule %in% RASHID_ERRORS
   all$severity <- NULL
   list(errors = all[is_err, , drop = FALSE], advice = all[!is_err, , drop = FALSE])
 }
 
 rashid_text <- function(x) if (is.list(x)) as.character(jsonlite::toJSON(x, auto_unbox = TRUE)) else paste(x, collapse = ", ")
 
-# rule ids of rashid's portolan-only metadata pass (its own profile, not stac or the assets)
+# rashid's metadata pass enforces portolan's own profile (AGENTS.md, titles, thumbnails,
+# providers, its schema identifier, ...). kept are the rule families that say whether the files
+# are what the catalog claims: stac structure (STR), asset bytes against metadata and
+# cloud-optimized layout (DAT), and live hosting (LIV).
 rashid_portolan_only <- function(rule) {
-  is.na(rule) || grepl("^PTL-(META|PROFILE|PORTOLAN|MD)", rule)
+  is.na(rule) || !grepl("^PTL-(STR|DAT|LIV)-", rule)
 }

@@ -1,0 +1,303 @@
+# json ----
+test_that("arrays of length one stay arrays", {
+  doc <- list(
+    type = "Feature", stac_extensions = sdm_extension(), id = "x", bbox = c(1, 2, 3, 4),
+    properties = list(`sdm:predictors` = "depth", `sdm:derived_from` = "source-a", keywords = "sdm",
+                      `proj:shape` = c(1, 1), title = "a scalar stays a scalar", `sdm:month` = 2L),
+    links = list(), assets = list(data = list(href = "https://example.org/a.tif", roles = "data",
+                                              `pmtiles:layers` = "range", `raster:bands` = list(list(data_type = "float32")))))
+  o <- jsonlite::fromJSON(sdm_to_json(doc), simplifyVector = FALSE)
+  expect_type(o$stac_extensions, "list")
+  expect_type(o$assets$data$roles, "list")
+  expect_equal(o$assets$data$roles, list("data"))
+  expect_equal(o$properties[["sdm:predictors"]], list("depth"))
+  expect_equal(o$properties[["sdm:derived_from"]], list("source-a"))
+  expect_equal(o$properties$keywords, list("sdm"))
+  expect_equal(o$assets$data[["pmtiles:layers"]], list("range"))
+  expect_equal(o$properties$title, "a scalar stays a scalar")
+  expect_identical(o$properties[["sdm:month"]], 2L)
+  expect_length(o$bbox, 4)
+  expect_match(sdm_to_json(doc, pretty = FALSE), '"roles":["data"]', fixed = TRUE)
+  expect_match(sdm_to_json(doc, pretty = FALSE), '"stac_extensions":["https://oceanmetrics.io', fixed = TRUE)
+})
+
+test_that("summaries, I() and data frames are arrays; empty objects stay objects; NULL is null", {
+  j <- sdm_to_json(list(
+    summaries = list(`sdm:method` = "gam", `sdm:month` = 1L), custom = I("one"), plain = "one",
+    assets = list(), properties = list(), links = list(), datetime = NULL,
+    metrics = data.frame(name = c("auc", "tss"), value = c(0.9, 0.6), partition = c("cv", NA))), pretty = FALSE)
+  expect_match(j, '"sdm:method":["gam"]', fixed = TRUE)
+  expect_match(j, '"sdm:month":[1]', fixed = TRUE)
+  expect_match(j, '"custom":["one"],"plain":"one"', fixed = TRUE)
+  expect_match(j, '"assets":{},"properties":{},"links":[]', fixed = TRUE)
+  expect_match(j, '"datetime":null', fixed = TRUE)
+  expect_match(j, '"metrics":[{"name":"auc","value":0.9,"partition":"cv"},{"name":"tss","value":0.6}]', fixed = TRUE)
+})
+
+test_that("numbers keep their precision and NA becomes null", {
+  j <- sdm_to_json(list(a = 0.1234567890123, b = 1843200, c = 100000, y = I(c(1.5, NA, 3))), pretty = FALSE)
+  expect_equal(j, '{"a":0.1234567890123,"b":1843200,"c":100000,"y":[1.5,null,3]}')
+})
+
+test_that("every bundled example survives a read and a write unchanged", {
+  for (name in sdm_example()) {
+    path <- sdm_example(name)
+    a    <- jsonlite::fromJSON(path, simplifyVector = FALSE)
+    f    <- tempfile(fileext = ".json")
+    sdm_write(sdm_read(path), f)
+    expect_identical(jsonlite::fromJSON(f, simplifyVector = FALSE), a, info = name)
+  }
+})
+
+test_that("sdm_read keeps where the document came from, and sdm_write drops it", {
+  path <- sdm_example("item-am-static.json")
+  item <- sdm_read(path)
+  expect_equal(attr(item, "sdm_source"), normalizePath(path))
+  expect_null(attr(sdm_read(sdm_to_json(item)), "sdm_source"))
+  expect_error(sdm_read(file.path(tempdir(), "no-such.json")), "not found")
+})
+
+# pieces ----
+test_that("an asset gets its sdm fields prefixed, and size and checksum from a local file", {
+  a <- sdm_asset("https://example.org/se.tif", roles = "uncertainty", title = "SE", uncertainty_type = "se", of = "data", month = 2)
+  expect_equal(a[["sdm:uncertainty_type"]], "se")
+  expect_equal(a[["sdm:of"]], "data")
+  expect_identical(a[["sdm:month"]], 2L)
+  expect_equal(a$roles, list("uncertainty"))
+  expect_equal(a$type, "image/tiff; application=geotiff; profile=cloud-optimized")
+  expect_null(a[["file:size"]])
+  expect_error(sdm_asset("https://example.org/se.tif", uncertainty_type = "variance"), "uncertainty_type")
+  expect_error(sdm_asset("https://example.org/a.tif", value_column = "v"), "namespace is closed")
+  f <- tempfile(fileext = ".csv")
+  writeBin(charToRaw("abc"), f)
+  b <- sdm_asset(f, roles = "report", report_standard = "odmap", "table:row_count" = 1)
+  expect_equal(b[["file:size"]], 3)
+  expect_equal(b[["file:checksum"]], sdm_checksum(f))
+  expect_equal(b$type, "text/csv")
+  expect_equal(b[["table:row_count"]], 1)
+})
+
+# item ----
+test_that("an Item has the STAC core fields and lists the extensions its fields need", {
+  item <- fx_item(title = "Cod", description = "d", version = 2, collection = "example",
+                  links = list(sdm_link("describedby", "https://example.org/rmms.json")),
+                  "sci:citation" = "Example (2026).")
+  expect_equal(item$type, "Feature")
+  expect_equal(item$stac_version, "1.1.0")
+  expect_equal(item$bbox, c(-71, 40, -65, 45))
+  expect_equal(item$geometry$coordinates[[1]][[3]], c(-65, 45))
+  expect_equal(item$properties$datetime, "2019-01-01T00:00:00Z")
+  expect_equal(item$properties$version, "2")
+  expect_equal(item$collection, "example")
+  ext <- unlist(item$stac_extensions)
+  expect_true(all(c("https://stac-extensions.github.io/version/v1.2.0/schema.json",
+                    "https://stac-extensions.github.io/scientific/v1.0.0/schema.json") %in% ext))
+  expect_equal(ext[length(ext)], sdm_extension())
+  expect_true(sdm_validate(item)$ok)
+  expect_equal(unlist(fx_item(sdm_version = "1.0.0", props = sdm_props("suitability", "gam", "x", version = "1.0.0"))$stac_extensions),
+               sdm_extension("1.0.0"))
+})
+
+test_that("an observation window writes datetime as null; a missing date-time defaults to now", {
+  item <- fx_item(datetime = NULL, start_datetime = "2003-01-01", end_datetime = as.Date("2019-12-31"))
+  expect_true("datetime" %in% names(item$properties))
+  expect_null(item$properties$datetime)
+  expect_equal(item$properties$end_datetime, "2019-12-31T23:59:59Z")
+  expect_match(sdm_to_json(item, pretty = FALSE), '"datetime":null,"start_datetime":"2003-01-01T00:00:00Z"', fixed = TRUE)
+  expect_error(fx_item(datetime = NULL, start_datetime = "2003-01-01"), "both")
+  expect_match(fx_item(datetime = NULL)$properties$datetime, "^[0-9]{4}-[0-9]{2}-[0-9]{2}T")
+})
+
+test_that("an Item without a bbox has a null geometry; invalid input is refused", {
+  item <- fx_item(bbox = NULL)
+  expect_true("geometry" %in% names(item))
+  expect_null(item$geometry)
+  expect_false("bbox" %in% names(item))
+  expect_error(fx_item(props = list(`sdm:method` = "gam")), "missing required property 'sdm:response_type'")
+  expect_error(fx_item(assets = list(sdm_asset("https://example.org/a.tif"))), "named by asset key")
+  expect_error(fx_item(bbox = c(1, 2)), "west, south, east, north")
+  expect_error(fx_item("sdm:method" = "glm"), "given twice")
+})
+
+test_that("an Item from a raster is filled from the file", {
+  skip_if_not_installed("terra")
+  dir <- fx_dir()
+  cog <- sdm_cog(fx_raster(), file.path(dir, "gadus.tif"))
+  item <- sdm_item_from_raster(cog, fx_props(value_unit = "unitless"), datetime = "2019-01-01", title = "Cod", asset_title = "Surface")
+  a <- item$assets$data
+  expect_equal(item$id, "gadus")
+  expect_equal(item$properties$title, "Cod")
+  expect_equal(a$title, "Surface")
+  expect_equal(item$bbox, c(-71, 40, -65, 45))
+  expect_equal(a[["proj:code"]], "EPSG:4326")
+  expect_equal(a[["proj:shape"]], c(40, 60))
+  expect_equal(a[["proj:transform"]], c(0.1, 0, -71, 0, -0.125, 45, 0, 0, 1))
+  expect_equal(a[["proj:bbox"]], c(-71, 40, -65, 45))
+  expect_equal(a$type, "image/tiff; application=geotiff; profile=cloud-optimized")
+  expect_equal(a[["file:size"]], file.size(cog$path))
+  expect_equal(a[["file:checksum"]], sdm_checksum(cog$path))
+  band <- a[["raster:bands"]][[1]]
+  expect_equal(band$data_type, "float32")
+  expect_equal(band$nodata, "nan")
+  expect_equal(band$unit, "unitless")
+  vals <- terra::values(terra::rast(cog$path))[, 1]
+  expect_equal(band$statistics$minimum, min(vals))
+  expect_equal(band$statistics$maximum, max(vals))
+  expect_equal(band$statistics$mean, mean(vals), tolerance = 1e-6)
+  # the web-mercator copy is a second asset that is not the data asset
+  expect_equal(item$assets$visual$roles, list("visual"))
+  expect_equal(item$assets$visual[["proj:code"]], "EPSG:3857")
+  ext <- unlist(item$stac_extensions)
+  expect_true(all(c("https://stac-extensions.github.io/projection/v2.0.0/schema.json",
+                    "https://stac-extensions.github.io/raster/v1.1.0/schema.json",
+                    "https://stac-extensions.github.io/file/v2.1.0/schema.json") %in% ext))
+})
+
+test_that("a projected raster gets a longitude and latitude bbox", {
+  skip_if_not_installed("terra")
+  dir <- fx_dir()
+  r <- terra::rast(nrows = 10, ncols = 10, xmin = 500000, xmax = 600000, ymin = 4500000, ymax = 4600000,
+                   crs = "EPSG:32619", vals = 1:100)
+  f <- file.path(dir, "utm.tif")
+  terra::writeRaster(r, f)
+  item <- sdm_item_from_raster(f, fx_props(), datetime = "2019-01-01", stats = FALSE)
+  expect_equal(item$assets$data[["proj:code"]], "EPSG:32619")
+  expect_true(all(item$bbox[c(1, 3)] > -70 & item$bbox[c(1, 3)] < -67))
+  expect_true(all(item$bbox[c(2, 4)] > 40 & item$bbox[c(2, 4)] < 42))
+  expect_equal(item$assets$data[["proj:bbox"]], c(500000, 4500000, 600000, 4600000))
+  expect_null(item$assets$data[["raster:bands"]][[1]]$statistics)
+  expect_equal(item$assets$data$type, "image/tiff; application=geotiff")
+})
+
+# collection and catalog ----
+item_a <- fx_item()
+item_b <- fx_item("example-other", bbox = c(-60, 20, -50, 30), datetime = "2020-06-01",
+                  props = sdm_props("density", "density_surface_model", "Another Institute", "seasonal", taxon = "Stenella frontalis"))
+
+test_that("a Collection spans its Items, links them and summarises their fields", {
+  coll <- sdm_collection("example", "Example surfaces", list(item_a, item_b), title = "Example", keywords = "sdm")
+  expect_equal(coll$type, "Collection")
+  expect_equal(coll$extent$spatial$bbox[[1]], c(-71, 20, -50, 45))
+  expect_equal(coll$extent$temporal$interval[[1]], list("2019-01-01T00:00:00Z", "2020-06-01T00:00:00Z"))
+  links <- Filter(function(l) l$rel == "item", coll$links)
+  expect_equal(vapply(links, `[[`, "", "href"), c("./items/example-gadus_morhua.json", "./items/example-other.json"))
+  expect_equal(coll$summaries[["sdm:method"]], list("density_surface_model", "gam"))
+  expect_equal(coll$summaries[["sdm:temporal_interval"]], list("seasonal", "static"))
+  expect_equal(vapply(coll$summaries[["sdm:taxon"]], `[[`, "", "scientific_name"), c("Gadus morhua", "Stenella frontalis"))
+  expect_match(sdm_to_json(coll, pretty = FALSE), '"keywords":["sdm"]', fixed = TRUE)
+  expect_true(sdm_validate(coll)$ok)
+})
+
+test_that("a Collection takes a block of its own, and needs items or a block", {
+  coll <- sdm_collection("example", "d", props = sdm_props("suitability", "env_envelope", "AquaMaps"))
+  expect_equal(coll[["sdm:method"]], "env_envelope")
+  expect_equal(coll$extent$spatial$bbox[[1]], c(-180, -90, 180, 90))
+  expect_equal(coll$extent$temporal$interval[[1]], list(NULL, NULL))
+  expect_match(sdm_to_json(coll, pretty = FALSE), '"interval":[[null,null]]', fixed = TRUE)
+  expect_true(sdm_validate(coll)$ok)
+  expect_error(sdm_collection("example", "d"), "no sdm: field")
+})
+
+test_that("merging an Item is idempotent and widens the extent and the summaries", {
+  coll <- sdm_collection("example", "d", list(item_a))
+  c1   <- sdm_collection_merge(coll, item_a)
+  n    <- function(c) sum(vapply(c$links, function(l) l$rel == "item", logical(1)))
+  expect_equal(n(c1), 1)
+  expect_equal(c1, coll)
+  c2 <- sdm_collection_merge(c1, item_b)
+  expect_equal(n(c2), 2)
+  expect_equal(c2$extent$spatial$bbox[[1]], c(-71, 20, -50, 45))
+  expect_equal(c2$extent$temporal$interval[[1]][[2]], "2020-06-01T00:00:00Z")
+  expect_equal(c2$summaries[["sdm:response_type"]], list("density", "probability"))
+  expect_length(c2$summaries[["sdm:taxon"]], 2)
+  expect_equal(sdm_collection_merge(c2, item_b), c2)
+  # a collection read from disk merges the same way
+  f <- tempfile(fileext = ".json")
+  sdm_write(coll, f)
+  c3 <- sdm_collection_merge(sdm_read(f), item_b)
+  expect_equal(unlist(c3$extent$spatial$bbox[[1]]), c(-71, 20, -50, 45))
+  expect_true(sdm_validate(c3)$ok)
+})
+
+test_that("a Catalog links its children", {
+  cat <- sdm_catalog("node", "A node", children = list(sdm_collection("example", "d", list(item_a)), "other"))
+  expect_equal(cat$type, "Catalog")
+  expect_equal(vapply(cat$links, `[[`, "", "href"), c("./catalog.json", "./example/collection.json", "./other/collection.json"))
+  expect_equal(sdm_validate(cat)$kind, "catalog")
+})
+
+# index ----
+test_that("the item index has one row per Item and restores the Items exactly", {
+  skip_if_not_installed("arrow")
+  f   <- sdm_item_index(list(item_a, item_b), tempfile(fileext = ".parquet"))
+  tbl <- arrow::read_parquet(f, as_data_frame = FALSE)
+  expect_equal(tbl$num_rows, 2)
+  df <- as.data.frame(tbl)
+  expect_equal(df$id, c("example-gadus_morhua", "example-other"))
+  expect_equal(df[["sdm:method"]], c("gam", "density_surface_model"))
+  expect_equal(df[["sdm:taxon"]], c("Gadus morhua", "Stenella frontalis"))
+  expect_s3_class(df$datetime, "POSIXct")
+  expect_equal(format(df$datetime[2], "%Y-%m-%d", tz = "UTC"), "2020-06-01")
+  expect_equal(df$bbox$xmin, c(-71, -60))
+  expect_match(tbl$schema$GetFieldByName("stac_extensions")$type$ToString(), "^list<.*string>$")
+  expect_equal(tbl$schema$GetFieldByName("geometry")$type$ToString(), "binary")
+  geo <- jsonlite::fromJSON(tbl$metadata$geo)
+  expect_equal(geo$primary_column, "geometry")
+  expect_equal(geo$columns$geometry$bbox, c(-71, 20, -50, 45))
+  back <- sdm_read_index(f)
+  expect_equal(back, lapply(list(item_a, item_b), function(i) jsonlite::fromJSON(sdm_to_json(i), simplifyVector = FALSE)))
+  expect_true(all(vapply(back, function(i) sdm_validate(i)$ok, logical(1))))
+})
+
+test_that("the geometry of the index is the WKB of the Item geometry", {
+  skip_if_not_installed("sf")
+  wkb <- stacsdm4r:::geometry_wkb(item_a$geometry)
+  g   <- sf::st_as_sfc(structure(list(wkb), class = "WKB"), crs = 4326)
+  expect_equal(as.numeric(sf::st_bbox(g)), c(-71, 40, -65, 45))
+  expect_equal(as.character(sf::st_geometry_type(g)), "POLYGON")
+  pt <- stacsdm4r:::geometry_wkb(list(type = "Point", coordinates = list(-70, 42)))
+  expect_equal(sf::st_coordinates(sf::st_as_sfc(structure(list(pt), class = "WKB")))[1, ], c(X = -70, Y = 42))
+  expect_null(stacsdm4r:::geometry_wkb(NULL))
+})
+
+# static catalog ----
+test_that("a static catalog is laid out with relative links, copied assets and an item index", {
+  skip_if_not_installed("terra")
+  skip_if_not_installed("arrow")
+  dir <- fx_dir()
+  cat_dir <- fx_catalog(dir)
+  expect_setequal(list.files(cat_dir, recursive = TRUE),
+                  c("catalog.json", "example/collection.json", "example/items.parquet",
+                    "example/items/example-gadus_morhua.json", "example/items/gadus_morhua.tif"))
+  item <- sdm_read(file.path(cat_dir, "example/items/example-gadus_morhua.json"))
+  expect_equal(item$assets$data$href, "./gadus_morhua.tif")
+  expect_equal(item$collection, "example")
+  rels <- vapply(item$links, `[[`, "", "rel")
+  expect_equal(rels, c("root", "parent", "collection"))
+  expect_equal(item$links[[1]]$href, "../../catalog.json")
+  coll <- sdm_read(file.path(cat_dir, "example/collection.json"))
+  expect_equal(coll$assets$items$roles, list("collection-mirror"))
+  expect_equal(coll$assets$items$type, "application/vnd.apache.parquet")
+  expect_equal(coll$assets$items$href, "./items.parquet")
+  expect_equal(coll$assets$items[["file:checksum"]], sdm_checksum(file.path(cat_dir, "example/items.parquet")))
+  root <- sdm_read(file.path(cat_dir, "catalog.json"))
+  expect_equal(sum(vapply(root$links, function(l) l$rel == "child", logical(1))), 1)
+  expect_equal(sdm_read_index(file.path(cat_dir, "example/items.parquet"))[[1]]$id, "example-gadus_morhua")
+  expect_true(sdm_validate(cat_dir)$ok)
+})
+
+test_that("writing again adds an Item and keeps the catalog's single child link", {
+  skip_if_not_installed("arrow")
+  dir  <- fx_dir()
+  coll <- sdm_collection("example", "d", list(item_a))
+  sdm_write_catalog(dir, coll, list(item_a), catalog = sdm_catalog("node", "A node", title = "Node"))
+  sdm_write_catalog(dir, sdm_read(file.path(dir, "example/collection.json")), list(item_b))
+  root <- sdm_read(file.path(dir, "catalog.json"))
+  expect_equal(root$id, "node")
+  expect_equal(sum(vapply(root$links, function(l) l$rel == "child", logical(1))), 1)
+  coll2 <- sdm_read(file.path(dir, "example/collection.json"))
+  expect_equal(sum(vapply(coll2$links, function(l) l$rel == "item", logical(1))), 2)
+  expect_length(sdm_read_index(file.path(dir, "example/items.parquet")), 2)
+  # a remote href is left alone
+  expect_equal(sdm_read(file.path(dir, "example/items/example-other.json"))$assets$data$href, "https://example.org/sdm/gadus_morhua.tif")
+})

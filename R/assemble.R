@@ -184,6 +184,14 @@ used_extensions <- function(doc) {
     if (any(rels %in% c("pmtiles", "xyz", "tilejson", "wmts", "3dtiles"))) STAC_EXT[["web_map_links"]])
 }
 
+# stac_extensions of a document: those its fields need, any others it already lists, and the
+# sdm identifier last
+extension_list <- function(doc, extra = NULL) {
+  listed <- c(unlist(doc$stac_extensions), extra)
+  is_sdm <- grepl("/stac-sdm/", listed, fixed = TRUE)
+  as.list(unique(c(used_extensions(doc), listed[!is_sdm], listed[is_sdm])))
+}
+
 # stop with the errors of a validation
 stop_invalid <- function(v, what) {
   if (v$ok) return(invisible(TRUE))
@@ -268,7 +276,7 @@ sdm_item <- function(id, props, assets = list(), bbox = NULL, geometry = NULL, d
     collection      = collection)
   # a null geometry is written as null (stac allows it); a null bbox or collection is left out
   item <- item[!vapply(item, is.null, logical(1)) | names(item) == "geometry"]
-  item$stac_extensions <- as.list(unique(c(used_extensions(item), extensions, sdm_extension(sdm_version))))
+  item$stac_extensions <- extension_list(item, c(extensions, sdm_extension(sdm_version)))
   stop_invalid(sdm_validate(item, advice = FALSE), "The Item")
   item
 }
@@ -282,13 +290,14 @@ raster_fields <- function(path, unit = NULL, stats = TRUE) {
   need_pkg("terra", "to read a raster")
   r   <- terra::rast(path)
   ext <- terra::ext(r)
-  bb  <- as.numeric(c(ext[1], ext[3], ext[2], ext[4]))
+  bb  <- unname(as.vector(ext))[c(1, 3, 2, 4)]
   has_crs <- nzchar(terra::crs(r))
   if (!has_crs || terra::is.lonlat(r)) {
     bb_ll <- bb
   } else {
     poly  <- terra::project(terra::as.polygons(ext, crs = terra::crs(r)), "EPSG:4326")
-    bb_ll <- as.numeric(terra::ext(poly))[c(1, 3, 2, 4)]
+    bb_ll <- unname(as.vector(terra::ext(poly)))[c(1, 3, 2, 4)]
+    bb_ll <- pmin(pmax(bb_ll, c(-180, -90, -180, -90)), c(180, 90, 180, 90))
   }
   d    <- if (has_crs) terra::crs(r, describe = TRUE) else list(authority = NA, code = NA)
   code <- if (!is.na(d$code) && !is.na(d$authority)) paste0(d$authority, ":", d$code) else NULL
@@ -327,10 +336,10 @@ raster_fields <- function(path, unit = NULL, stats = TRUE) {
 #' @param href where the file will be served from; default the local path, which
 #'   [sdm_write_catalog()] copies next to the Item and links relatively
 #' @param asset_key key of the data asset
-#' @param title title of the data asset
+#' @param asset_title title of the data asset
 #' @param assets further assets (named list of [sdm_asset()]), e.g. uncertainty and diagnostics
 #' @param stats whether to compute band statistics, which reads the whole raster
-#' @param ... further arguments of [sdm_item()]
+#' @param ... further arguments of [sdm_item()], such as `title`, `datetime`, `collection`
 #' @return the Item as a nested list
 #' @examplesIf requireNamespace("terra", quietly = TRUE)
 #' r   <- terra::rast(nrows = 20, ncols = 30, xmin = -71, xmax = -65, ymin = 40, ymax = 45,
@@ -342,8 +351,8 @@ raster_fields <- function(path, unit = NULL, stats = TRUE) {
 #' item$assets$data[["proj:shape"]]
 #' @export
 #' @concept assemble
-sdm_item_from_raster <- function(x, props, id = NULL, href = NULL, asset_key = "data", title = NULL,
-                                 assets = list(), stats = TRUE, ...) {
+sdm_item_from_raster <- function(x, props, id = NULL, href = NULL, asset_key = "data",
+                                 asset_title = NULL, assets = list(), stats = TRUE, ...) {
   mercator <- NULL
   if (is.list(x) && !is.null(x$path)) {
     mercator <- x$web_mercator$path
@@ -358,7 +367,7 @@ sdm_item_from_raster <- function(x, props, id = NULL, href = NULL, asset_key = "
     a    <- sdm_asset(href %||% path, roles = roles, title = title, type = type, path = path)
     list(asset = structure(c(a, rf$fields), sdm_path = attr(a, "sdm_path")), bbox = rf$bbox)
   }
-  main <- raster_asset(x, href, "data", title)
+  main <- raster_asset(x, href, "data", asset_title)
   out  <- stats::setNames(list(main$asset), asset_key)
   if (!is.null(mercator)) {
     merc_href <- if (is.null(href)) NULL else paste0(tools::file_path_sans_ext(href), "_3857.tif")
@@ -461,7 +470,7 @@ sdm_collection <- function(id, description, items = list(), title = NULL, props 
       assets      = assets,
       item_assets = item_assets)),
     list(links = c(unname(links), lapply(items, item_link))))
-  coll$stac_extensions <- as.list(unique(c(used_extensions(coll), sdm_extension(sdm_version))))
+  coll$stac_extensions <- extension_list(coll, sdm_extension(sdm_version))
   stop_invalid(sdm_validate(coll, advice = FALSE), "The Collection")
   coll
 }
@@ -522,7 +531,7 @@ sdm_collection_merge <- function(collection, item) {
     }
   }
   if (length(old)) collection$summaries <- old
-  collection$stac_extensions <- as.list(unique(c(unlist(collection$stac_extensions), used_extensions(collection))))
+  collection$stac_extensions <- extension_list(collection)
   collection
 }
 
@@ -632,7 +641,8 @@ sdm_item_index <- function(items, path) {
   geo <- list(version = "1.1.0", primary_column = "geometry", columns = list(geometry = compact(list(
     encoding       = "WKB",
     geometry_types = list(),
-    bbox           = if (all(is.finite(all_bb))) c(min(all_bb[, 1]), min(all_bb[, 2]), max(all_bb[, 3]), max(all_bb[, 4]))))))
+    bbox           = if (all(is.finite(all_bb))) c(min(all_bb[, 1]), min(all_bb[, 2]), max(all_bb[, 3]), max(all_bb[, 4])),
+    covering       = BBOX_COVERING))))
   tbl <- tbl$ReplaceSchemaMetadata(c(tbl$metadata, list(
     geo               = as.character(jsonlite::toJSON(geo, auto_unbox = TRUE)),
     `stac-geoparquet` = as.character(jsonlite::toJSON(list(version = "1.1.0", writer = user_agent()), auto_unbox = TRUE)))))
@@ -658,6 +668,11 @@ sdm_read_index <- function(path) {
   tbl <- arrow::read_parquet(path, col_select = "item", as_data_frame = TRUE)
   lapply(tbl$item, jsonlite::fromJSON, simplifyVector = FALSE)
 }
+
+# geoparquet 1.1 covering: the struct column `bbox` holds the bounds of each row, so a reader
+# can skip row groups by their statistics
+BBOX_COVERING <- list(bbox = list(xmin = list("bbox", "xmin"), ymin = list("bbox", "ymin"),
+                                  xmax = list("bbox", "xmax"), ymax = list("bbox", "ymax")))
 
 # geojson geometry (as a list) -> wkb raw vector, for the simple types an item uses; a geometry
 # of another type, or none, becomes a missing value
@@ -779,7 +794,7 @@ sdm_write_catalog <- function(dir, collection, items = list(), catalog = NULL, i
       index_path <- sdm_item_index(all_items, file.path(dir_coll, "items.parquet"))
       collection$assets <- c(collection$assets %||% list(), list())
       collection$assets[["items"]] <- index_asset(index_path)
-      collection$stac_extensions <- as.list(unique(c(unlist(collection$stac_extensions), used_extensions(collection))))
+      collection$stac_extensions <- extension_list(collection)
     }
   }
   coll_path <- sdm_write(collection, file.path(dir_coll, "collection.json"))

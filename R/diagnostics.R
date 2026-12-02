@@ -211,7 +211,7 @@ sdm_add_diagnostic <- function(item, path, kind = "bundle", predictor = NULL, ke
                        type = if (kind == "bundle") "application/json" else sdm_media_type(path),
                        path = if (local) path, diagnostic = kind, predictor = predictor))
   item$assets[[key]]   <- do.call(sdm_asset, args)
-  item$stac_extensions <- as.list(unique(c(used_extensions(item), unlist(item$stac_extensions))))
+  item$stac_extensions <- extension_list(item)
   item
 }
 
