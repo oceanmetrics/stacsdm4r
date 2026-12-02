@@ -143,17 +143,28 @@ print.sdm_odmap_check <- function(x, ...) {
 
 # resolving the crosswalk against a document ----
 
-# a value as text for a protocol cell
-odmap_text <- function(v) {
+# one value as text for a protocol cell: a taxon by its name, a geometry by its type, an array
+# by its entries, any other object as json
+odmap_text_one <- function(v) {
   if (is.null(v)) return(character())
   if (is.list(v)) {
-    if (!is.null(names(v)) || any(vapply(v, is.list, logical(1)))) {
-      return(as.character(jsonlite::toJSON(json_prep(v), auto_unbox = TRUE, null = "null", digits = NA)))
+    if (!length(v)) return(character())
+    if (is.null(names(v))) return(paste(unlist(lapply(v, odmap_text_one)), collapse = ", "))
+    if (is_string(v$scientific_name)) {
+      return(paste0(v$scientific_name, if (is_string(v$common_name)) paste0(" (", v$common_name, ")")))
     }
-    v <- unlist(v)
+    if (is_string(v$type) && !is.null(v$coordinates)) return(paste(v$type, "geometry"))
+    return(as.character(jsonlite::toJSON(json_prep(v), auto_unbox = TRUE, null = "null", digits = NA)))
   }
   v <- v[!is.na(v)]
-  if (!length(v)) character() else paste(unique(as.character(v)), collapse = ", ")
+  if (!length(v)) character() else paste(as.character(v), collapse = ", ")
+}
+
+# the values found for one field, as one text
+odmap_text <- function(values) {
+  txt <- unlist(lapply(values, odmap_text_one))
+  txt <- unique(txt[nzchar(txt)])
+  if (!length(txt)) character() else paste(txt, collapse = ", ")
 }
 
 # walk a dotted path with [] for arrays, e.g. "sdm:predictors[].importance"; a string entry of
@@ -213,7 +224,7 @@ odmap_resolve <- function(doc, expr) {
     } else if (grepl(":\\*", token)) {
       props <- if (identical(doc$type, "Feature")) doc$properties else doc
       for (prefix in regmatches(token, gregexpr("[a-z0-9_]+:(?=\\*)", token, perl = TRUE))[[1]]) {
-        for (f in names(props)[startsWith(names(props), prefix)]) put(f, props[[f]])
+        for (f in names(props)[startsWith(names(props), prefix)]) put(f, list(props[[f]]))
       }
     } else if (grepl("^sdm:diagnostic ", token)) {
       kinds <- trimws(strsplit(sub(" with sdm:predictor$", "", sub("^sdm:diagnostic ", "", token)), ",")[[1]])
@@ -271,6 +282,8 @@ odmap_coverage <- function(doc) {
 #' @concept odmap
 sdm_odmap_draft <- function(item, path = NULL) {
   doc <- read_json(item)$doc
+  # an r list is read in the form it is written in: vectors as json arrays
+  if (is.list(item)) doc <- jsonlite::fromJSON(sdm_to_json(doc, pretty = FALSE), simplifyVector = FALSE)
   stopifnot("`item` must be a STAC Item or Collection" = isTRUE(doc$type %in% c("Feature", "Collection")))
   cw  <- sdm_odmap_crosswalk()
   value <- vapply(seq_len(nrow(cw)), function(i) {
