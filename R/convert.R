@@ -268,12 +268,17 @@ find_tiler <- function() {
 write_pmtiles <- function(x, path, layer, tiler, min_zoom = 0, max_zoom = NULL) {
   if (file.exists(path)) unlink(path)
   if (tiler == "freestiler") {
+    # freestiler writes its scratch files to TMPDIR, which is not always writable: point it at
+    # the session's temporary folder for the call
+    old_tmp <- Sys.getenv("TMPDIR", unset = NA)
+    Sys.setenv(TMPDIR = tempdir())
+    on.exit(if (is.na(old_tmp)) Sys.unsetenv("TMPDIR") else Sys.setenv(TMPDIR = old_tmp), add = TRUE)
     args <- list(x, path, layer_name = layer, min_zoom = as.integer(min_zoom), overwrite = TRUE, quiet = TRUE)
     if (!is.null(max_zoom)) args$max_zoom <- as.integer(max_zoom)
     do.call(freestiler::freestile, args)
   } else {
     geojson <- tempfile(fileext = ".geojson")
-    on.exit(unlink(geojson))
+    on.exit(unlink(geojson), add = TRUE)
     sf::st_write(x, geojson, driver = "GeoJSON", quiet = TRUE, delete_dsn = TRUE)
     args <- c("-o", shQuote(path), "-l", shQuote(layer), "--force", "--quiet",
               paste0("--minimum-zoom=", as.integer(min_zoom)),

@@ -241,6 +241,8 @@ sdm_validate <- function(x, level = c("valid", "conformant"), schema = "auto", a
   kind <- doc_kind(doc)
   if (kind == "other") stop("`x` is not a JSON object.", call. = FALSE)
   json <- r$json %||% sdm_to_json(doc, pretty = FALSE)
+  # an r list is checked in the form it is written in: vectors as json arrays
+  if (is.null(r$json)) doc <- jsonlite::fromJSON(json, simplifyVector = FALSE)
 
   if (kind == "item_collection") {
     return(validate_features(doc, level, schema, advice, base_url, checksum, max_bytes, r$source))
