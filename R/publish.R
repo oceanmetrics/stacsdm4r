@@ -450,6 +450,14 @@ item_files <- function(it) {
   out
 }
 
+# the files of an item to send and to count: each file once. assets that share an href are
+# one file (a table listed once per value column), kept under the first of their keys in
+# document order; the server stores it once and gives every sharing asset its address.
+item_uploads <- function(it, files = item_files(it)) {
+  hrefs <- vapply(names(files), function(k) it$doc$assets[[k]]$href, character(1))
+  files[!duplicated(hrefs)]
+}
+
 # publish ----
 
 #' Publish a static catalog
@@ -554,7 +562,8 @@ published <- function(target, kind, items, ...) {
 # when `item_json` (the hosted api stores and counts both)
 items_frame <- function(tree, href = function(cl, it) NA_character_, item_json = FALSE) {
   rows <- unlist(lapply(tree, function(cl) lapply(cl$items, function(it) {
-    bytes <- sum(file.size(item_files(it))) + if (item_json) file.size(it$path) else 0
+    # a file that several assets share is counted once
+    bytes <- sum(file.size(item_uploads(it))) + if (item_json) file.size(it$path) else 0
     data.frame(collection = cl$id, id = it$id, bytes = bytes, href = href(cl, it), stringsAsFactors = FALSE)
   })), recursive = FALSE)
   if (length(rows)) do.call(rbind, rows) else data.frame(collection = character(), id = character(), bytes = numeric(), href = character())
@@ -730,8 +739,9 @@ publish_hosted <- function(dir, collection = NULL, token = NULL, api = NULL, rev
   for (cl in tree) {
     for (it in cl$items) {
       url   <- sprintf("%s/collections/%s/%s/items/%s", api, user, cl$id, it$id)
-      files <- item_files(it)
-      # the item first, then the descriptive fields of its collection, then one part per file
+      files <- item_uploads(it)
+      # the item first, then the descriptive fields of its collection, then one part per file:
+      # a file that several assets share goes once, under the first of their keys
       parts <- c(
         list(item = curl::form_file(it$path, type = "application/geo+json")),
         if (file.size(cl$path) <= HOSTED_COLLECTION_MAX_BYTES) list(collection = curl::form_file(cl$path, type = "application/json")),

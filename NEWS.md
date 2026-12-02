@@ -78,6 +78,10 @@ documents written for 1.0.0.
   the quota are checked before anything is uploaded; `sdm_me()`, `sdm_check_quota()`,
   `sdm_submit_review()`, `sdm_unpublish()`, `sdm_ping_harvester()`, `sdm_plans()`,
   `sdm_token_rotate()`.
+- A file that several assets of an Item share (the same `href`, as a table listed once per
+  value column) is published once: the hosted target sends one part, named for the first of
+  the sharing asset keys, and the quota and item-size checks, like the `bytes` every target
+  reports, count it once. A folder, an object store and a STAC API get one copy as well.
 - Hosted publishing waits for a busy account: HTTP 409 `publish_in_progress` is retried after
   the server's `Retry-After` (else a growing wait), `tries = 3` times in all by default, in
   `sdm_publish()` and `sdm_unpublish()`; after that the error has the class

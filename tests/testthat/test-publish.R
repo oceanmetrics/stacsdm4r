@@ -732,3 +732,87 @@ test_that("over http: a transient failure is retried, and the multipart parts ar
   expect_equal(unlist(seen$filenames), c("example-gadus_morhua.json", "collection.json", "table.csv"))
   expect_equal(unlist(seen$sizes)[3], 8)
 })
+
+# assets that share one file ----
+# a table listed once per value column: three assets, one file
+fx_shared_catalog <- function(dir, bytes = 600) {
+  src <- file.path(dir, "src")
+  dir.create(src)
+  csv <- fx_file(src, "cells.csv", strrep("a", bytes))
+  fx_plain_catalog(file.path(dir, "cat"), list(
+    data    = sdm_asset(csv, value_column = "value"),
+    data_lo = sdm_asset(csv, roles = "uncertainty", uncertainty_type = "ci_lower", uncertainty_level = 0.95, of = "data", value_column = "lo"),
+    data_hi = sdm_asset(csv, roles = "uncertainty", uncertainty_type = "ci_upper", uncertainty_level = 0.95, of = "data", value_column = "hi"),
+    remote  = sdm_asset("https://example.org/sdm/p.tif", roles = "predictor", predictor = "depth")))
+}
+
+test_that("hosted: a file that several assets share is sent once, under the first of their keys", {
+  cat_dir <- fx_shared_catalog(fx_dir())
+  item    <- file.path(cat_dir, "example/items/example-gadus_morhua.json")
+  expect_length(unique(vapply(sdm_read(item)$assets[1:3], `[[`, "", "href")), 1)
+  shared  <- "https://files.example.org/cells.csv"
+  log <- mock_api(hosted_handler(put = function(req) json(list(
+    item_id = "example-gadus_morhua", bytes = 1, used_bytes = 1024^2 + 1, quota_bytes = 10 * 1024^2,
+    links = list(item = "https://stac.example.org/i.json", assets = list(data = shared, data_lo = shared, data_hi = shared))))))
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  put <- log$reqs[[2]]
+  expect_named(put$body$data, c("item", "collection", "asset:data"))
+  expect_equal(basename(put$body$data[["asset:data"]]$path), "cells.csv")
+  # counted once, with the item document
+  expect_equal(out$items$bytes, 600 + file.size(item))
+  expect_equal(out$quota$bytes, 600 + file.size(item))
+  # the answer names every sharing asset, with the one address
+  expect_equal(unlist(out$responses[[1]]$links$assets), c(data = shared, data_lo = shared, data_hi = shared))
+})
+
+test_that("hosted: the quota and item-size checks count a shared file once", {
+  cat_dir <- fx_shared_catalog(fx_dir(), bytes = 5000)
+  once    <- 5000 + file.size(file.path(cat_dir, "example/items/example-gadus_morhua.json"))
+  # room for the file once, not three times: the publish goes through
+  fits <- utils::modifyList(ME, list(quota_bytes = once + 100, used_bytes = 0, max_item_bytes = once + 100))
+  expect_lt(fits$quota_bytes, 3 * 5000)
+  log <- mock_api(hosted_handler(me = fits))
+  out <- sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  expect_true(out$quota$ok %||% TRUE)
+  expect_equal(sum(grepl("^PUT ", calls(log))), 1)
+  expect_true(sdm_publish(cat_dir, "hosted", api = API, dry_run = TRUE)$items$bytes == once)
+  # and it is refused when even one copy does not fit
+  log <- mock_api(hosted_handler(me = utils::modifyList(fits, list(max_item_bytes = once - 1))))
+  expect_error(sdm_publish(cat_dir, "hosted", token = TOKEN, api = API), class = "sdm_quota_exceeded")
+  expect_false(any(grepl("^PUT ", calls(log))))
+})
+
+test_that("hosted: two files are two parts even when their assets look alike", {
+  dir <- fx_dir()
+  src <- file.path(dir, "src")
+  dir.create(src)
+  cat_dir <- fx_plain_catalog(file.path(dir, "cat"), list(
+    data = sdm_asset(fx_file(src, "a.csv", "a,b\n1,2\n")), se = sdm_asset(fx_file(src, "b.csv", "a,b\n1,2\n"), roles = "uncertainty", uncertainty_type = "se", of = "data")))
+  log <- mock_api(hosted_handler())
+  sdm_publish(cat_dir, "hosted", token = TOKEN, api = API)
+  expect_named(log$reqs[[2]]$body$data, c("item", "collection", "asset:data", "asset:se"))
+})
+
+test_that("a folder and a STAC API get a shared file once", {
+  dir     <- fx_dir()
+  cat_dir <- fx_shared_catalog(dir)
+  www     <- file.path(dir, "www")
+  out     <- sdm_publish(cat_dir, www, base_url = "https://example.org/stac")
+  expect_equal(list.files(file.path(www, "example/items")), c("cells.csv", "example-gadus_morhua.json"))
+  expect_equal(out$items$bytes, 600)
+  assets <- sdm_read(file.path(www, "example/items/example-gadus_morhua.json"))$assets
+  expect_equal(unique(vapply(assets[1:3], `[[`, "", "href")), "https://example.org/stac/example/items/cells.csv")
+  # a stac api stores no files: the Item is sent once, with the one address on each asset
+  log <- mock_api(function(req) if (identical(req$method %||% "GET", "GET")) json(list(code = "NotFound"), 404L) else json(list(), 201L))
+  api <- sdm_publish(cat_dir, "https://stac.example.org", base_url = "https://example.org/stac")
+  expect_equal(api$items$bytes, 600)
+  posted <- body_doc(log$reqs[[length(log$reqs)]])
+  expect_equal(unique(vapply(posted$assets[1:3], `[[`, "", "href")), "https://example.org/stac/example/items/cells.csv")
+})
+
+test_that("item_uploads keeps the first key of each shared href, in document order", {
+  it <- list(doc = list(assets = list(b = list(href = "./t.csv"), a = list(href = "./t.csv"), c = list(href = "./u.csv"), d = list(href = "./t.csv"))))
+  files <- c(b = "/x/t.csv", a = "/x/t.csv", c = "/x/u.csv", d = "/x/t.csv")
+  expect_equal(stacsdm4r:::item_uploads(it, files), c(b = "/x/t.csv", c = "/x/u.csv"))
+  expect_equal(stacsdm4r:::item_uploads(it, files[0]), files[0])
+})
