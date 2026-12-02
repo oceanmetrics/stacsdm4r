@@ -20,7 +20,8 @@
 #' The schemas, the conformance fixtures and the ODMAP crosswalk are copied from the
 #' specification repository by `data-raw/sync_spec.R`.
 #'
-#' @importFrom cli cli_abort cli_alert_danger cli_alert_success cli_bullets cli_inform cli_text cli_warn
+#' @importFrom cli cli_abort cli_alert_danger cli_alert_info cli_alert_success cli_bullets cli_inform
+#' @importFrom cli cli_text cli_warn
 #' @importFrom curl form_file
 #' @importFrom digest digest
 #' @importFrom httr2 req_auth_bearer_token req_body_json req_body_multipart req_body_raw req_error
@@ -28,6 +29,7 @@
 #' @importFrom httr2 resp_body_json resp_body_raw resp_body_string resp_header resp_status
 #' @importFrom jsonlite fromJSON toJSON write_json
 #' @importFrom jsonvalidate json_validator
+#' @importFrom tools file_path_sans_ext
 #' @importFrom stats median na.omit predict sd setNames
 #' @importFrom utils packageVersion read.csv write.csv
 #' @keywords internal

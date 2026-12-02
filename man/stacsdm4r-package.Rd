@@ -33,6 +33,7 @@ specification repository by \code{data-raw/sync_spec.R}.
 Useful links:
 \itemize{
   \item \url{https://github.com/oceanmetrics/stacsdm4r}
+  \item \url{https://oceanmetrics.github.io/stacsdm4r/}
   \item Report bugs at \url{https://github.com/oceanmetrics/stacsdm4r/issues}
 }
 

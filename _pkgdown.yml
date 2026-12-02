@@ -1,0 +1,47 @@
+url: https://oceanmetrics.github.io/stacsdm4r/
+
+template:
+  bootstrap: 5
+
+reference:
+  - title: Describe
+    desc: The `sdm:` block and its objects, checked against the schema as they are built.
+    contents:
+      - has_concept("describe")
+  - title: Convert
+    desc: Surfaces to cloud-native files.
+    contents:
+      - has_concept("convert")
+  - title: Assemble
+    desc: Items, Collections, Catalogs, a static catalog on disk and its item index.
+    contents:
+      - has_concept("assemble")
+  - title: Diagnostics
+    desc: The numbers behind response curves, variable importance and evaluation curves.
+    contents:
+      - has_concept("diagnostics")
+  - title: Validate
+    desc: Levels `valid` and `conformant`, and advice.
+    contents:
+      - has_concept("validate")
+  - title: ODMAP
+    desc: Reporting-standard protocols through the specification's crosswalk.
+    contents:
+      - has_concept("odmap")
+  - title: Publish
+    desc: To a folder, a STAC API or the hosted publish API.
+    contents:
+      - has_concept("publish")
+  - title: Read
+    contents:
+      - has_concept("read")
+  - title: Utilities
+    contents:
+      - has_concept("utils")
+      - stacsdm4r-package
+
+articles:
+  - title: Get started
+    navbar: ~
+    contents:
+      - stacsdm4r

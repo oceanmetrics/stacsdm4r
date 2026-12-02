@@ -64,6 +64,7 @@ export(sdm_write_catalog)
 importFrom(cli,
   cli_abort,
   cli_alert_danger,
+  cli_alert_info,
   cli_alert_success,
   cli_bullets,
   cli_inform,
@@ -104,6 +105,7 @@ importFrom(stats,
   sd,
   setNames
 )
+importFrom(tools,file_path_sans_ext)
 importFrom(utils,
   packageVersion,
   read.csv,

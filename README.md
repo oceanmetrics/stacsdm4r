@@ -1,0 +1,227 @@
+---
+output: github_document
+---
+
+<!-- README.md is generated from README.Rmd by knitr::knit("README.Rmd"): edit this file -->
+
+
+
+# stacsdm4r
+
+Describe, convert, assemble, validate and publish species distribution models as
+[STAC](https://stacspec.org), with the [`sdm` extension](https://github.com/oceanmetrics/stac-sdm)
+(version 1.1.0; documents written for 1.0.0 are still read and validated). Native R: no Python.
+
+| Layer | What it does | Functions |
+|---|---|---|
+| describe | the `sdm:` block and its objects, checked against the schema as they are built | `sdm_props()`, `sdm_taxon()`, `sdm_predictor()`, `sdm_evaluation()`, `sdm_metric()`, `sdm_aggregation()`, `sdm_spatial_key()`, `sdm_from_rmm()` |
+| convert | rasters to Cloud-Optimized GeoTIFF, polygons to GeoParquet and PMTiles, keyed values to Parquet | `sdm_cog()`, `sdm_is_cog()`, `sdm_polygons()`, `sdm_keyed_table()`, `sdm_tools()` |
+| assemble | Items, Collections, Catalogs, a static catalog on disk, a Parquet index of Items | `sdm_item()`, `sdm_item_from_raster()`, `sdm_asset()`, `sdm_link()`, `sdm_collection()`, `sdm_collection_merge()`, `sdm_catalog()`, `sdm_write()`, `sdm_to_json()`, `sdm_write_catalog()`, `sdm_item_index()` |
+| diagnostics | the numbers behind response curves, variable importance and evaluation curves, from model objects | `sdm_diagnostics()`, `sdm_response_curve()`, `sdm_roc()`, `sdm_add_diagnostic()`, `sdm_diagnostics_from()` |
+| validate | `valid` (the schema) and `conformant` (the files are what the catalog says), plus advice | `sdm_validate()`, `sdm_conformance()` |
+| odmap | read, check and draft ODMAP protocols through the specification's crosswalk | `sdm_odmap_read()`, `sdm_odmap_check()`, `sdm_odmap_draft()`, `sdm_odmap_crosswalk()` |
+| publish | to a folder, a STAC API, or the hosted Ocean Metrics publish API | `sdm_publish()`, `sdm_me()`, `sdm_check_quota()`, `sdm_submit_review()`, `sdm_unpublish()`, `sdm_ping_harvester()`, `sdm_plans()`, `sdm_token_rotate()` |
+| read | documents and item indexes | `sdm_read()`, `sdm_read_index()` |
+
+## Install
+
+The package is not on CRAN. From a checkout:
+
+```r
+devtools::install("stacsdm4r")
+```
+
+`terra`, `sf` and `arrow` are optional: they are needed by the converters and the item index, not
+by describing, assembling, validating or publishing.
+
+## Example
+
+Every example on this page was run when the page was built; the data are synthetic and the
+addresses are under `https://example.org/`.
+
+
+``` r
+library(stacsdm4r)
+
+props <- sdm_props(
+  response_type    = "probability",
+  method           = "gam",
+  source_authority = "Example Marine Institute",
+  taxon            = sdm_taxon("Gadus morhua", "Atlantic cod", authorities = c(worms = 126436)),
+  predictors       = c("depth", "bottom_temperature"),
+  evaluation       = sdm_evaluation(sdm_metric("auc", 0.88, "cv")))
+
+set.seed(1)
+r    <- terra::rast(nrows = 60, ncols = 80, xmin = -71, xmax = -65, ymin = 40, ymax = 45,
+                    crs = "EPSG:4326", vals = runif(4800))
+work <- file.path(tempdir(), "readme")
+cog  <- sdm_cog(r, file.path(work, "src", "gadus_morhua.tif"), web_mercator = FALSE)
+item <- sdm_item_from_raster(cog, props, id = "example-gadus_morhua", datetime = "2019-01-01",
+                             title = "Atlantic cod, probability of occurrence", version = "1")
+str(item$assets$data[c("type", "proj:code", "proj:shape", "file:size", "file:checksum")])
+#> List of 5
+#>  $ type         : chr "image/tiff; application=geotiff; profile=cloud-optimized"
+#>  $ proj:code    : chr "EPSG:4326"
+#>  $ proj:shape   : num [1:2] 60 80
+#>  $ file:size    : num 19007
+#>  $ file:checksum: chr "122026d9eb0e8ca34041138d6f474b52caf0ec0cfcc16920f77d2e1654a15f9fcf7d"
+```
+
+Write a static catalog and validate it. `conformant` opens the files; advice lists what the
+specification recommends and the catalog lacks.
+
+
+``` r
+catalog <- file.path(work, "catalog")
+sdm_write_catalog(catalog, sdm_collection("example", "Example distribution models", list(item)), list(item))
+sdm_validate(catalog, level = "conformant", rashid = "never")
+#> ✔ catalog directory: conformant (sdm-1.1.0)
+#> 8 pieces of advice:
+#> ℹ catalog.json (document): a Catalog carries no sdm: fields; its Collections and Items are what is
+#>   validated
+#> ℹ example/collection.json /assets: local file (items): range requests are not checked until the
+#>   files are hosted [pass base_url to probe the server they will be served from]
+#> ℹ example/items/example-gadus_morhua.json /assets: local file (data): range requests are not
+#>   checked until the files are hosted [pass base_url to probe the server they will be served from]
+#> ℹ example/items/example-gadus_morhua.json /assets: no response curve for predictors: depth,
+#>   bottom_temperature [attach a figure with sdm:diagnostic response_curve and sdm:predictor, or a
+#>   diagnostics bundle]
+#> ℹ example/items/example-gadus_morhua.json /assets: no variable importance [give importance in each
+#>   Predictor Object, or attach sdm:diagnostic variable_importance or a bundle]
+#> ℹ example/items/example-gadus_morhua.json /assets: no evaluation curve (roc, precision_recall or
+#>   calibration) [attach one computed on data the model was not fitted to, as a figure or in a
+#>   diagnostics bundle]
+#> ℹ example/items/example-gadus_morhua.json /assets: no reporting-standard record is attached [attach
+#>   an ODMAP or RMMS record as an asset with role report and sdm:report_standard]
+#> ℹ example/items/example-gadus_morhua.json (document): fills 10 of the 20 ODMAP elements the
+#>   extension maps directly; not found: Authorship: Study link; Scale of Analysis: Temporal extent;
+#>   Software: Software; Software: Code availability; Predictor variables: Data sources; Predictor
+#>   variables: Temporal extent; Performance statistics: Performance on training data; Performance
+#>   statistics: Performance on test data; Plausibility check: Response shapes; Prediction output:
+#>   Prediction unit [see sdm_odmap_draft()]
+```
+
+An invalid document says where:
+
+
+``` r
+item$properties[["sdm:response_type"]] <- "abundance"
+sdm_validate(item)$errors[, c("pointer", "message")]
+#>                         pointer
+#> 1 /properties/sdm:response_type
+#>                                                                                                       message
+#> 1 must be one of: occurrence, range, suitability, probability, density, biomass, mixed, richness, uncertainty
+```
+
+Values keyed to H3 cells need no geometry column; `sdm:spatial_key` says where the geometry comes
+from.
+
+
+``` r
+cells <- sdm_keyed_table(
+  data.frame(h3 = c("85283473fffffff", "85283477fffffff"), density = c(0.12, 0.31)),
+  key = "h3", scheme = "h3", resolution = 5,
+  descriptions = c(h3 = "H3 cell index", density = "animals per square kilometre"))
+str(cells$asset[c("type", "sdm:spatial_key", "table:row_count")])
+#> List of 3
+#>  $ type           : chr "application/vnd.apache.parquet"
+#>  $ sdm:spatial_key:List of 3
+#>   ..$ column    : chr "h3"
+#>   ..$ scheme    : chr "h3"
+#>   ..$ resolution: int 5
+#>  $ table:row_count: int 2
+```
+
+Diagnostics from a fitted model (`maxnet`, `ENMevaluation`, `mgcv::gam`, or a plain list):
+
+
+``` r
+set.seed(42)
+d   <- data.frame(depth = runif(300, 0, 200), sst = runif(300, 5, 25))
+d$p <- rbinom(300, 1, plogis(3 - 0.04 * d$depth + 0.05 * d$sst))
+fit <- mgcv::gam(p ~ s(depth, k = 4) + s(sst, k = 4), data = d, family = binomial)
+sdm_diagnostics_from(fit, n_points = 20)
+#> <sdm_diagnostics> bundle
+#> • response curves: depth, sst
+#> • variable importance: 2 predictors
+#> • evaluation: metrics, roc
+```
+
+Publish to a folder that is served over HTTPS:
+
+
+``` r
+out <- sdm_publish(catalog, file.path(work, "www"), base_url = "https://example.org/stac")
+out$items$href
+#> [1] "https://example.org/stac/example/items/example-gadus_morhua.json"
+```
+
+## The hosted publish API
+
+```r
+Sys.setenv(STACSDM_TOKEN = "...")   # or pass token =; it is never written to disk or printed
+sdm_me()                                               # account, tier, quota
+sdm_publish(catalog, "hosted", dry_run = TRUE)         # what would be sent, and whether it fits
+sdm_publish(catalog, "hosted", review = TRUE)          # upload, then submit for review
+```
+
+Before anything is uploaded the client checks what the server would refuse: Collection ids and
+Item ids the server does not take (lower-case slugs, no `--`, never `v` and digits alone), kinds
+of file it does not store (it stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV), and
+the quota, counting each Item document with its files. An asset with an `https://` href stays
+where it is and costs nothing. Errors of the API are classed conditions (`sdm_api_quota_exceeded`,
+`sdm_api_too_large`, `sdm_api_invalid_item`, ...) carrying the server's own fields. The base URL
+is `https://publish.oceanmetrics.io/v1`, or the argument `api`, or the environment variable
+`STACSDM_API`.
+
+## External tools
+
+
+``` r
+sdm_tools()[, c("tool", "available", "used_by")]
+#>         tool available                                             used_by
+#> 1      terra      TRUE     sdm_cog(), sdm_is_cog(), sdm_item_from_raster()
+#> 2       gdal      TRUE                                           sdm_cog()
+#> 3   gdal_cog      TRUE                                           sdm_cog()
+#> 4         sf      TRUE                                      sdm_polygons()
+#> 5      arrow      TRUE sdm_polygons(), sdm_keyed_table(), sdm_item_index()
+#> 6 tippecanoe      TRUE                            sdm_polygons() (PMTiles)
+#> 7 freestiler      TRUE sdm_polygons() (PMTiles, when tippecanoe is absent)
+#> 8     rashid      TRUE   sdm_validate(level = "conformant") on a directory
+```
+
+PMTiles need `tippecanoe` on the `PATH` or the R package `freestiler`; without either
+`sdm_polygons(pmtiles = FALSE)` still writes GeoParquet. When Portolan's `rashid` is on the
+`PATH`, `sdm_validate(dir, level = "conformant")` runs it too and keeps its findings on STAC
+structure, asset bytes and hosting, with their rule ids.
+
+## The specification is bundled
+
+The JSON Schemas, the conformance fixtures, the examples and the ODMAP crosswalk are copied from
+the `stac-sdm` repository by `data-raw/sync_spec.R` into `inst/extdata/spec/`, with the commit
+recorded in `SOURCE.json`. A test fails when the copy differs from a `stac-sdm` checkout next to
+the package, and another asserts every verdict of the conformance manifest:
+
+
+``` r
+fixtures <- sdm_conformance()
+table(valid = fixtures$valid, schema = fixtures$schema)
+#>        schema
+#> valid   diagnostics-1.1.0 sdm-1.0.0 sdm-1.1.0
+#>   FALSE                 6         4        37
+#>   TRUE                  2         2        11
+```
+
+## Limits to know
+
+- A keyed table cannot say which column holds the value: the extension has no field for it, so
+  `sdm_keyed_table()` only describes the columns in `table:columns`.
+- An uncertainty asset of type `ci_lower`, `ci_upper` or `quantile` cannot state its level in a
+  field; `sdm_validate()` advises putting it in the asset title or description.
+- `sdm:temporal_interval` has no `weekly` or `daily` value.
+- The dictionary of the ODMAP application is GPL-3 and is not bundled; `sdm_odmap_read()` reads the
+  CSV a user exports from it.
+
+## Licence
+
+MIT. See `LICENSE`.

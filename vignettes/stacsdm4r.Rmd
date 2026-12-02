@@ -1,0 +1,188 @@
+---
+title: "Quick start: from a raster to a published, validated STAC catalog"
+output: rmarkdown::html_vignette
+vignette: >
+  %\VignetteIndexEntry{Quick start: from a raster to a published, validated STAC catalog}
+  %\VignetteEngine{knitr::rmarkdown}
+  %\VignetteEncoding{UTF-8}
+---
+
+```{r, include = FALSE}
+has_geo <- requireNamespace("terra", quietly = TRUE) && requireNamespace("arrow", quietly = TRUE)
+knitr::opts_chunk$set(collapse = TRUE, comment = "#>", eval = has_geo)
+options(width = 100, cli.width = 100)
+```
+
+`stacsdm4r` implements the [`sdm` extension](https://github.com/oceanmetrics/stac-sdm) of STAC for
+species distribution models, in five layers: **describe** a surface, **convert** it to a
+cloud-native file, **assemble** STAC documents, **validate** them, and **publish** them. Everything
+below runs offline; the raster is synthetic and every address is under `https://example.org/`.
+
+```{r}
+library(stacsdm4r)
+```
+
+## Describe
+
+`sdm_props()` builds the `sdm:` block and checks it against the JSON Schema of the extension, so
+a wrong value stops here and not in a catalog.
+
+```{r}
+props <- sdm_props(
+  response_type     = "probability",
+  method            = "gam",
+  source_authority  = "Example Marine Institute",
+  temporal_interval = "annual",
+  taxon             = sdm_taxon("Gadus morhua", "Atlantic cod", authorities = c(worms = 126436)),
+  value_unit        = "unitless",
+  value_range       = c(0, 1),
+  env_datetime      = c(2019, 2019),
+  predictors        = list(
+    sdm_predictor("depth", unit = "m", temporal = "static", importance = 0.62),
+    sdm_predictor("bottom_temperature", unit = "degC", temporal = "dynamic", importance = 0.38)),
+  evaluation        = sdm_evaluation(
+    sdm_metric("auc", 0.93, "train"),
+    sdm_metric("auc", 0.88, "cv")))
+names(props)
+```
+
+```{r, error = TRUE}
+sdm_props("abundance", "gam", "Example Marine Institute")
+```
+
+## Convert
+
+A raster becomes a Cloud-Optimized GeoTIFF, with a second copy on the web-map tile grid.
+
+```{r}
+set.seed(1)
+r <- terra::rast(nrows = 60, ncols = 80, xmin = -71, xmax = -65, ymin = 40, ymax = 45,
+                 crs = "EPSG:4326", vals = runif(4800))
+work <- file.path(tempdir(), "quickstart")
+cog  <- sdm_cog(r, file.path(work, "src", "gadus_morhua_2019.tif"))
+c(cog$is_cog, cog$web_mercator$is_cog)
+```
+
+Polygons go to GeoParquet and PMTiles with `sdm_polygons()`, and values keyed to H3 cells or
+gazetteer places to plain Parquet with `sdm_keyed_table()`; `sdm_tools()` reports which external
+tools are available.
+
+## Assemble
+
+The Item takes its footprint, projection and band statistics from the file.
+
+```{r}
+item <- sdm_item_from_raster(
+  cog, props,
+  id             = sdm_item_id("example", "Gadus morhua", "2019"),
+  title          = "Probability of occurrence of Atlantic cod, 2019",
+  start_datetime = "2019-01-01",
+  end_datetime   = "2019-12-31",
+  version        = "1")
+item$id
+names(item$assets)
+```
+
+The numbers behind the diagnostic figures travel as one JSON file, the diagnostics bundle.
+`sdm_diagnostics_from()` builds it from a fitted `maxnet`, `ENMevaluation` or `mgcv::gam` object;
+here it is built by hand.
+
+```{r}
+bundle <- sdm_diagnostics(
+  response_curves = list(
+    sdm_response_curve("depth", x = c(0, 100, 200, 400), y = c(0.2, 0.7, 0.5, 0.1), type = "smooth", unit = "m"),
+    sdm_response_curve("bottom_temperature", x = c(2, 6, 10, 14), y = c(0.6, 0.7, 0.4, 0.1), type = "smooth")),
+  variable_importance = c(depth = 0.62, bottom_temperature = 0.38),
+  evaluation = list(roc = sdm_roc(c(1, 1, 0, 1, 0, 0), c(0.9, 0.8, 0.7, 0.6, 0.3, 0.1), partition = "cv")),
+  path = file.path(work, "src", "diagnostics.json"))
+item <- sdm_add_diagnostic(item, bundle)
+```
+
+A Collection spans its Items, and `sdm_write_catalog()` lays everything out as a static catalog
+with relative links, the asset files next to their Item, and a Parquet index of the Items.
+
+```{r}
+collection <- sdm_collection("example", "Example distribution models", list(item),
+                             title = "Example models", license = "CC-BY-4.0")
+catalog_dir <- file.path(work, "catalog")
+sdm_write_catalog(catalog_dir, collection, list(item))
+list.files(catalog_dir, recursive = TRUE)
+```
+
+## Validate
+
+Level `valid` checks the documents against the schema. Level `conformant` also opens the files:
+a GeoTIFF must be cloud-optimized, a Parquet file must have its footer, sizes and checksums must
+match. Advice lists what the specification recommends and the documents lack; it never fails a
+document.
+
+```{r}
+v <- sdm_validate(catalog_dir, level = "conformant", rashid = "never")
+v$ok
+v$level
+v$advice[, c("file", "rule")]
+```
+
+Errors come with a JSON Pointer:
+
+```{r}
+bad <- item
+bad$properties[["sdm:response_type"]] <- "abundance"
+bad$properties[["sdm:colour"]]        <- "blue"
+sdm_validate(bad)$errors[, c("pointer", "message")]
+```
+
+## Reporting standards
+
+The crosswalk of the specification maps the elements of the ODMAP protocol to fields of the
+catalog, so a protocol can be started from what the Item already says, and a finished one can be
+checked for gaps.
+
+```{r}
+draft <- sdm_odmap_draft(item)
+head(draft[!is.na(draft$value), c("element", "value")], 6)
+```
+
+## Publish
+
+To a folder served over HTTPS: the catalog is copied, and with `base_url` every asset href and
+`self` link is made absolute.
+
+```{r}
+out <- sdm_publish(catalog_dir, file.path(work, "www"), base_url = "https://example.org/stac")
+out$items[, c("collection", "id", "href")]
+```
+
+To a STAC API with the transaction extension, or to the hosted Ocean Metrics publish API. The
+token is read from the environment variable `STACSDM_TOKEN`; it is never written to disk or
+printed. The quota is checked before anything is uploaded.
+
+```{r, eval = FALSE}
+sdm_publish(catalog_dir, "https://stac.example.org/api", base_url = "https://example.org/stac")
+
+sdm_me()$tier
+sdm_publish(catalog_dir, "hosted", dry_run = TRUE)$quota$message
+sdm_publish(catalog_dir, "hosted", review = TRUE, note = "First version.")
+```
+
+## Read
+
+`sdm_read()` reads an Item, Collection or Catalog from a path or a URL, and `sdm_read_index()`
+the Items of a Collection from its Parquet index, without opening one file per Item.
+
+```{r}
+items <- sdm_read_index(file.path(catalog_dir, "example", "items.parquet"))
+items[[1]]$properties[["sdm:taxon"]]$scientific_name
+```
+
+Catalogs behind a STAC API are searched with [`rstac`](https://brazil-data-cube.github.io/rstac/);
+what it returns can be validated as it is.
+
+```{r, eval = FALSE}
+library(rstac)
+found <- stac("https://stac.example.org/api") |>
+  stac_search(collections = "example", bbox = c(-71, 40, -65, 45), limit = 10) |>
+  get_request()
+sdm_validate(found)$ok
+vapply(found$features, function(f) f$properties[["sdm:method"]], character(1))
+```
