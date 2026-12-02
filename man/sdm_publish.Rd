@@ -62,9 +62,13 @@ temporary folder and synchronised with the \code{aws} program.
 \item \strong{a STAC API} (\code{target} is its \verb{https://} address): Collections and Items are created or
 updated through the transaction extension. An API stores metadata, not files: publish the
 files to a folder first and give its address as \code{base_url}.
-\item \strong{the hosted Ocean Metrics publish API} (\code{target = "hosted"}): each Item is sent with its
-asset files in one request. The quota of the account is checked before anything is
-uploaded.
+\item \strong{the hosted Ocean Metrics publish API} (\code{target = "hosted"}): each Item is sent in one
+request with the descriptive fields of its Collection and its asset files. Before anything
+is uploaded the names, the kinds of file and the quota of the account are checked: the
+server stores COG/TIFF, Parquet, PMTiles, PNG, SVG, PDF, JSON and CSV (not \code{.rds} or other
+files), counts the Item document and its files against the quota, and takes Collection ids
+that are lower-case slugs. An asset with an \verb{https://} href stays where it is: it is not
+uploaded and costs no quota.
 }
 
 Whatever the target, the catalog is validated first and nothing is sent when it has errors.

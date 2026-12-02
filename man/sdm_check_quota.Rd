@@ -13,12 +13,13 @@ sdm_check_quota(
 )
 }
 \arguments{
-\item{bytes}{size of the upload in bytes: the sum of the asset files}
+\item{bytes}{size of the upload in bytes: for each Item its document and the files it brings
+(the server counts both; an asset that stays at its own \verb{https://} address counts nothing)}
 
 \item{used}{bytes already stored for the account (\code{used_bytes} of \code{\link[=sdm_me]{sdm_me()}})}
 
 \item{quota}{quota of the account in bytes (\code{quota_bytes} of \code{\link[=sdm_me]{sdm_me()}}); the free tier has
-10 MB}
+10 MB. \code{Inf} for an account without a quota (\code{unlimited} of \code{\link[=sdm_me]{sdm_me()}}).}
 
 \item{max_item}{largest single Item the server accepts (\code{max_item_bytes}), with
 \code{largest_item} the largest one about to be sent}

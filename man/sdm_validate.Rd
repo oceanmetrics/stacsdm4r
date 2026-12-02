@@ -45,7 +45,8 @@ also \code{file})
 }
 \description{
 Works offline with the JSON Schemas bundled from the specification. The schema is chosen from
-the identifier the document lists in \code{stac_extensions} (1.0.0 or 1.1.0); a JSON object that is
+the identifier the document lists in \code{stac_extensions} (1.1.0, or 1.0.0 at either of its two
+addresses); a JSON object that is
 not a STAC document is treated as a diagnostics bundle, which is also checked for the rule
 JSON Schema cannot express (the arrays of one curve have equal length).
 }
@@ -57,7 +58,11 @@ Two levels:
 exists, a remote one answers an HTTP range request; a Cloud-Optimized GeoTIFF, a Parquet
 file or a PMTiles archive has the layout its media type promises; \code{file:checksum} and
 \code{file:size} match the bytes. A directory holding a static catalog is checked file by file,
-and by Portolan's \code{rashid} validator as well when that program is on the \code{PATH}.
+and by Portolan's \code{rashid} validator as well when that program is on the \code{PATH}: its
+findings on STAC structure, checksum, size, format, COG validity and range requests count
+as errors, its other findings on the data and the host as advice, and the rules of
+Portolan's own metadata profile are left out. The rule id (\code{PTL-...}), JSON pointer and fix
+hint of each finding are kept.
 }
 
 Advice never changes the verdict. It lists recommended things that are missing: diagnostics

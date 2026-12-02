@@ -107,6 +107,11 @@ schema_errors <- function(json, key, doc) {
     }
     if (!any(keep)) keep <- rep(TRUE, nrow(e))
   }
+  # `contains` fails once for the array and once for each of its entries: keep the one that
+  # says what is missing
+  has_contains <- e$instancePath[e$keyword == "contains"]
+  keep <- keep & !(e$keyword != "contains" & sub("/[0-9]+$", "", e$instancePath) %in% has_contains &
+                     grepl("/contains/", e$schemaPath, fixed = TRUE))
 
   out <- lapply(which(keep), function(i) {
     at      <- e$instancePath[i]
@@ -289,8 +294,8 @@ validate_features <- function(doc, level, schema, advice, base_url, checksum, ma
     if (!is.null(source)) attr(f, "sdm_source") <- source
     v <- sdm_validate(f, level, schema, advice, base_url, checksum, max_bytes)
     prefix <- sprintf("/features/%d", i - 1)
-    v$errors$pointer <- paste0(prefix, v$errors$pointer)
-    v$advice$pointer <- paste0(prefix, v$advice$pointer)
+    if (nrow(v$errors)) v$errors$pointer <- paste0(prefix, v$errors$pointer)
+    if (nrow(v$advice)) v$advice$pointer <- paste0(prefix, v$advice$pointer)
     v
   })
   errors  <- do.call(rbind, c(list(no_findings()), lapply(res, `[[`, "errors")))
@@ -758,6 +763,9 @@ layout_remote <- function(kind, url, probe, asset = list()) {
     return(list(advice = "cloud-optimized layout not confirmed: no GDAL layout marker in the first bytes, and the file could not be opened remotely"))
   }
   if (kind == "parquet") {
+    if (length(probe$head) < 4 || !identical(probe$head[1:4], charToRaw("PAR1"))) {
+      return(list(error = "not a Parquet file (wrong magic bytes at the start)"))
+    }
     tail <- probe_tail(url, 8)
     if (is.null(tail)) return(list(error = "could not read the Parquet footer by a suffix range request"))
     msg <- parquet_footer(probe$head[seq_len(min(4, length(probe$head)))], tail, probe$size)

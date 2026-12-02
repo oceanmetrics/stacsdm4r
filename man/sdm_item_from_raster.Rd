@@ -10,7 +10,7 @@ sdm_item_from_raster(
   id = NULL,
   href = NULL,
   asset_key = "data",
-  title = NULL,
+  asset_title = NULL,
   assets = list(),
   stats = TRUE,
   ...
@@ -29,13 +29,13 @@ EPSG:3857 copy is then added as a second asset with role \code{visual}}
 
 \item{asset_key}{key of the data asset}
 
-\item{title}{title of the data asset}
+\item{asset_title}{title of the data asset}
 
 \item{assets}{further assets (named list of \code{\link[=sdm_asset]{sdm_asset()}}), e.g. uncertainty and diagnostics}
 
 \item{stats}{whether to compute band statistics, which reads the whole raster}
 
-\item{...}{further arguments of \code{\link[=sdm_item]{sdm_item()}}}
+\item{...}{further arguments of \code{\link[=sdm_item]{sdm_item()}}, such as \code{title}, \code{datetime}, \code{collection}}
 }
 \value{
 the Item as a nested list

@@ -14,8 +14,10 @@ never written to disk or printed.}
 \verb{https://publish.oceanmetrics.io/v1}}
 }
 \value{
-list with \code{user}, \code{name}, \code{tier}, \code{quota_bytes}, \code{used_bytes}, \code{items},
-\code{max_item_bytes}
+list with \code{user}, \code{name}, \code{tier}, \code{quota_bytes}, \code{used_bytes} (the stored Items and
+their files, Item documents included), \code{items}, \code{max_item_bytes} (the most one Item may
+hold, document and files together), \code{unlimited} (when \code{TRUE} the account has no quota and
+\code{quota_bytes} is only a very large number), and any further fields the server adds
 }
 \description{
 \code{GET /me} of the hosted Ocean Metrics publish API.

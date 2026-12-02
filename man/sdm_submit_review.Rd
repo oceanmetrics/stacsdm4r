@@ -14,7 +14,9 @@ sdm_submit_review(
 )
 }
 \arguments{
-\item{user, collection, item}{the account, Collection id and Item id}
+\item{user, collection, item}{the account, Collection id and Item id. The server takes
+\code{user} and \code{collection} as lower-case slugs (letters, digits, \verb{_ . -}, no \verb{--}) and none of
+the three may be \code{v} and digits alone; other names are refused before anything is sent.}
 
 \item{note}{optional note to the reviewer}
 

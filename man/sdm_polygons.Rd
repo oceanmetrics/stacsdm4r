@@ -40,7 +40,8 @@ full-resolution polygons as GeoParquet with the geometry in EPSG:4326 for analys
 PMTiles archive of vector tiles for display.
 }
 \details{
-GeoParquet is written with \code{sf} and \code{arrow} (geometry as WKB, GeoParquet 1.1 metadata; the
+GeoParquet is written with \code{sf} and \code{arrow} (geometry as WKB, GeoParquet 1.1 metadata with a
+\code{bbox} covering column, so readers can skip row groups; the
 coordinate reference system is left out of the metadata, which by the GeoParquet
 specification means longitude and latitude on WGS 84). PMTiles needs the program
 \code{tippecanoe} on the \code{PATH}, or the \code{freestiler} package.
