@@ -21,6 +21,57 @@ test_that("arrays of length one stay arrays", {
   expect_match(sdm_to_json(doc, pretty = FALSE), '"stac_extensions":["https://oceanmetrics.io', fixed = TRUE)
 })
 
+test_that("roles and ids of an area, sdm:areas and sdm:reviews stay arrays at length one; a reviewer stays an object", {
+  # written by hand, with scalars where the specification has arrays of scalars
+  doc <- fx_item()
+  doc$properties[["sdm:areas"]]   <- list(list(roles = "mask", gazetteer = "https://example.org/places", ids = 3L))
+  doc$properties[["sdm:reviews"]] <- list(list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20", rating = 4L))
+  doc$assets$range                <- list(href = "https://example.org/range.parquet", roles = "area")
+  j <- sdm_to_json(doc, pretty = FALSE)
+  expect_match(j, '"sdm:areas":[{"roles":["mask"],"gazetteer":"https://example.org/places","ids":[3]}]', fixed = TRUE)
+  expect_match(j, '"sdm:reviews":[{"reviewer":{"name":"Josiah Carberry"},"date":"2026-11-20","rating":4}]', fixed = TRUE)
+  expect_match(j, '"roles":["area"]', fixed = TRUE)
+  expect_true(sdm_validate(doc)$ok)
+  # one string id stays a string in an array; several areas and reviews are written as they are
+  doc$properties[["sdm:areas"]]   <- list(list(roles = c("background", "mask"), ids = "fao:21"), list(roles = "mask", asset = "range"))
+  doc$properties[["sdm:reviews"]] <- list(list(reviewer = list(id = "https://example.org/reviewers/r-0042"), date = "2026-11-21"))
+  j <- sdm_to_json(doc, pretty = FALSE)
+  expect_match(j, '"sdm:areas":[{"roles":["background","mask"],"ids":["fao:21"]},{"roles":["mask"],"asset":"range"}]', fixed = TRUE)
+  expect_match(j, '"sdm:reviews":[{"reviewer":{"id":"https://example.org/reviewers/r-0042"},"date":"2026-11-21"}]', fixed = TRUE)
+  expect_true(sdm_validate(doc)$ok)
+  # with arrays on one line the document is the same
+  expect_equal(jsonlite::fromJSON(sdm_to_json(doc, arrays = "inline"), simplifyVector = FALSE), jsonlite::fromJSON(j, simplifyVector = FALSE))
+  expect_match(sdm_to_json(doc, arrays = "inline"), '"roles": ["background", "mask"]', fixed = TRUE)
+  # in summaries too
+  s <- sdm_to_json(list(summaries = list(`sdm:areas` = list(list(roles = "mask", ids = "fao:21")))), pretty = FALSE)
+  expect_equal(s, '{"summaries":{"sdm:areas":[{"roles":["mask"],"ids":["fao:21"]}]}}')
+})
+
+test_that("one object in the place of sdm:areas or sdm:reviews is not made an array: it is invalid, as it is on disk", {
+  # the constructors wrap one object; the serialiser does not repair a document
+  doc <- fx_item()
+  doc$properties[["sdm:areas"]] <- list(roles = "mask", ids = 3L)
+  expect_match(sdm_to_json(doc, pretty = FALSE), '"sdm:areas":{"roles":["mask"],"ids":[3]}', fixed = TRUE)
+  expect_equal(sdm_validate(doc)$errors$pointer, "/properties/sdm:areas")
+  doc$properties[["sdm:areas"]]   <- NULL
+  doc$properties[["sdm:reviews"]] <- list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20")
+  expect_equal(sdm_validate(doc)$errors$pointer, "/properties/sdm:reviews")
+  # the same object through sdm_props is an array of one
+  ok <- fx_item(props = fx_props(reviews = list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20")))
+  expect_match(sdm_to_json(ok, pretty = FALSE), '"sdm:reviews":[{"reviewer":{"name":"Josiah Carberry"},"date":"2026-11-20"}]', fixed = TRUE)
+})
+
+test_that("the conformance fixtures of areas and reviews survive a read and a write unchanged", {
+  fx <- sdm_conformance()
+  for (f in fx$file[fx$path %in% c("valid/item-areas.json", "valid/item-reviews.json")]) {
+    original <- jsonlite::fromJSON(f, simplifyVector = FALSE)
+    expect_identical(jsonlite::fromJSON(sdm_to_json(sdm_read(f)), simplifyVector = FALSE), original, info = basename(f))
+  }
+  areas <- sdm_read(fx$file[fx$path == "valid/item-areas.json"])$properties[["sdm:areas"]]
+  # a mixed array of identifiers keeps the kind of each entry
+  expect_identical(areas[[1]]$ids, list("marine_realms:3", 11L))
+})
+
 test_that("summaries, I() and data frames are arrays; empty objects stay objects; NULL is null", {
   j <- sdm_to_json(list(
     summaries = list(`sdm:method` = "gam", `sdm:month` = 1L), custom = I("one"), plain = "one",
@@ -173,6 +224,16 @@ test_that("an asset gets its sdm fields prefixed, and size and checksum from a l
 })
 
 # item ----
+test_that("an asset with role area holds the polygons an area names by its key", {
+  a <- sdm_asset("https://example.org/sdm/range.parquet", roles = "area", title = "IUCN range")
+  expect_equal(a$roles, list("area"))
+  expect_equal(a$type, "application/vnd.apache.parquet")
+  item <- fx_item(props = fx_props(areas = sdm_area("mask", scheme = "iucn_range", asset = "range")),
+                  assets = list(data = sdm_asset("https://example.org/sdm/p.tif"), range = a))
+  expect_true(sdm_validate(item)$ok)
+  expect_false(any(grepl("^area-", sdm_validate(item)$advice$rule)))
+})
+
 test_that("an Item has the STAC core fields and lists the extensions its fields need", {
   item <- fx_item(title = "Cod", description = "d", version = 2, collection = "example",
                   links = list(sdm_link("describedby", "https://example.org/rmms.json")),
@@ -268,6 +329,82 @@ test_that("a projected raster gets a longitude and latitude bbox", {
 item_a <- fx_item()
 item_b <- fx_item("example-other", bbox = c(-60, 20, -50, 30), datetime = "2020-06-01",
                   props = sdm_props("density", "density_surface_model", "Another Institute", "seasonal", taxon = "Stenella frontalis"))
+
+# areas and reviews of an Item that exists ----
+test_that("sdm_add_review appends a review and changes nothing else", {
+  item   <- fx_item(version = "7", props = fx_props(reviews = sdm_review("Josiah Carberry", "2026-11-20", rating = 4, version = "7")))
+  second <- sdm_review(sdm_reviewer(id = "https://example.org/reviewers/r-0042"), "2026-11-21")
+  out    <- sdm_add_review(item, second)
+  expect_length(out$properties[["sdm:reviews"]], 2)
+  expect_equal(out$properties[["sdm:reviews"]][[1]], item$properties[["sdm:reviews"]][[1]])
+  expect_equal(out$properties[["sdm:reviews"]][[2]], second)
+  # everything but the field is as it was: version, date-times, extensions, assets, links
+  rest <- function(x) { x$properties[["sdm:reviews"]] <- NULL; x }
+  expect_identical(rest(out), rest(item))
+  expect_identical(names(out$properties), names(item$properties))
+  expect_true(sdm_validate(out)$ok)
+  # the same review again is not a second review; a review that differs in one field is
+  expect_identical(sdm_add_review(out, second), out)
+  expect_length(sdm_add_review(out, sdm_review(sdm_reviewer(id = "https://example.org/reviewers/r-0042"), "2026-11-22"))$properties[["sdm:reviews"]], 3)
+  # several at once, each added once
+  both <- sdm_add_review(item, list(second, second, sdm_review("Josiah Carberry", "2026-11-23", rating = 5)))
+  expect_length(both$properties[["sdm:reviews"]], 3)
+})
+
+test_that("sdm_add_review and sdm_add_area start the field on a document that has none, read from a file or built", {
+  item <- sdm_read(sdm_example("item-nc-seasonal.json"))
+  expect_null(item$properties[["sdm:reviews"]])
+  out <- sdm_add_review(item, sdm_review("Josiah Carberry", "2026-11-20", rating = 2))
+  expect_equal(out$properties[["sdm:reviews"]], list(list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20", rating = 2L)))
+  expect_identical(out$stac_extensions, item$stac_extensions)
+  expect_true(sdm_validate(out)$ok)
+  # a review read back from json (a number, not an R integer) is recognised as the same review
+  back <- jsonlite::fromJSON(sdm_to_json(out), simplifyVector = FALSE)
+  expect_length(sdm_add_review(back, sdm_review("Josiah Carberry", "2026-11-20", rating = 2))$properties[["sdm:reviews"]], 1)
+  area  <- sdm_area("mask", scheme = "eez", gazetteer = "https://example.org/places", ids = "eez:8456")
+  out2  <- sdm_add_area(out, area)
+  expect_equal(out2$properties[["sdm:areas"]], list(area))
+  expect_identical(sdm_add_area(out2, area), out2)
+  expect_length(sdm_add_area(out2, list(area, sdm_area("background", href = "https://example.org/bg.parquet")))$properties[["sdm:areas"]], 2)
+  expect_true(sdm_validate(out2)$ok)
+  expect_match(sdm_to_json(out2, pretty = FALSE), '"sdm:areas":[{"roles":["mask"],"scheme":"eez","gazetteer":"https://example.org/places","ids":["eez:8456"]}]', fixed = TRUE)
+})
+
+test_that("sdm_add_area and sdm_add_review check what they are given", {
+  item <- fx_item()
+  expect_error(sdm_add_area(item, list(title = "no roles")), "roles", class = "sdm_invalid")
+  expect_error(sdm_add_area(item, "mask"), "one sdm_area\\(\\) object or a list of them")
+  expect_error(sdm_add_review(item, list(reviewer = list(name = "Josiah Carberry"))), "date", class = "sdm_invalid")
+  expect_error(sdm_add_review(item, list(reviewer = list(name = "reviewer@example.org"), date = "2026-11-20")), class = "sdm_contact_detail")
+  expect_error(sdm_add_review(item, list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20", rating = 9)), "rating", class = "sdm_invalid")
+  # nothing was added by a refused call
+  expect_null(item$properties[["sdm:reviews"]])
+})
+
+test_that("sdm_add_area and sdm_add_review refuse a document the field cannot go in", {
+  review <- sdm_review("Josiah Carberry", "2026-11-20")
+  fx     <- sdm_conformance()
+  old    <- sdm_read(fx$file[fx$path == "valid/item-v1.0.0.json"])
+  # the fields came with 1.1.0, and the identifier is not changed for the caller
+  expect_error(sdm_add_review(old, review), "sdm:reviews is not a field of version 1.0.0", class = "sdm_invalid")
+  expect_error(sdm_add_area(old, sdm_area("mask")), "sdm:areas is not a field of version 1.0.0", class = "sdm_invalid")
+  bare <- fx_item()
+  bare$stac_extensions <- list()
+  expect_error(sdm_add_review(bare, review), "does not name the SDM extension", class = "sdm_invalid")
+  expect_error(sdm_add_review(sdm_catalog("c", "d"), review), "Item or Collection")
+  expect_error(sdm_add_review("item.json", review), "Item or Collection")
+  broken <- fx_item()
+  broken$properties[["sdm:reviews"]] <- review
+  expect_error(sdm_add_review(broken, review), "is not an array")
+})
+
+test_that("a Collection takes an area at its top level", {
+  coll <- sdm_collection("example", "Example surfaces", props = fx_props())
+  out  <- sdm_add_area(coll, sdm_area("mask", scheme = "eez", href = "https://example.org/eez.parquet"))
+  expect_equal(out[["sdm:areas"]][[1]]$scheme, "eez")
+  expect_null(out$properties)
+  expect_true(sdm_validate(out)$ok)
+})
 
 test_that("a Collection spans its Items, links them and summarises their fields", {
   coll <- sdm_collection("example", "Example surfaces", list(item_a, item_b), title = "Example", keywords = "sdm")

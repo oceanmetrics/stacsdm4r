@@ -5,7 +5,9 @@ template:
 
 reference:
   - title: Describe
-    desc: The `sdm:` block and its objects, checked against the schema as they are built.
+    desc: >
+      The `sdm:` block and its objects (taxa, predictors, evaluation, areas, expert reviews),
+      checked against the schema as they are built.
     contents:
       - has_concept("describe")
   - title: Convert
@@ -13,7 +15,9 @@ reference:
     contents:
       - has_concept("convert")
   - title: Assemble
-    desc: Items, Collections, Catalogs, a static catalog on disk and its item index.
+    desc: >
+      Items, Collections, Catalogs, a static catalog on disk and its item index; an area or an
+      expert review added to an Item that exists.
     contents:
       - has_concept("assemble")
   - title: Diagnostics

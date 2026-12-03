@@ -8,15 +8,25 @@ output: github_document
 
 # stacsdm4r
 
+<!-- badges: start -->
+[![Lifecycle: experimental](https://img.shields.io/badge/lifecycle-experimental-orange.svg)](https://lifecycle.r-lib.org/articles/stages.html#experimental)
+<!-- badges: end -->
+
+> **This package is experimental.** It is at an early stage of its
+> [lifecycle](https://lifecycle.r-lib.org/articles/stages.html#experimental): functions,
+> arguments and return values may change from one version to the next without a period of
+> deprecation, and it is not on CRAN. If you depend on it, install a fixed commit and read
+> `NEWS.md` before you update.
+
 Describe, convert, assemble, validate and publish species distribution models as
 [STAC](https://stacspec.org), with the [`sdm` extension](https://github.com/oceanmetrics/stac-sdm)
 (version 1.1.0; documents written for 1.0.0 are still read and validated). Native R: no Python.
 
 | Layer | What it does | Functions |
 |---|---|---|
-| describe | the `sdm:` block and its objects, checked against the schema as they are built | `sdm_props()`, `sdm_taxon()`, `sdm_predictor()`, `sdm_evaluation()`, `sdm_metric()`, `sdm_aggregation()`, `sdm_spatial_key()`, `sdm_from_rmm()` |
+| describe | the `sdm:` block and its objects, checked against the schema as they are built | `sdm_props()`, `sdm_taxon()`, `sdm_predictor()`, `sdm_evaluation()`, `sdm_metric()`, `sdm_aggregation()`, `sdm_area()`, `sdm_review()`, `sdm_reviewer()`, `sdm_spatial_key()`, `sdm_from_rmm()` |
 | convert | rasters to Cloud-Optimized GeoTIFF, polygons to GeoParquet and PMTiles, keyed values to Parquet | `sdm_cog()`, `sdm_is_cog()`, `sdm_polygons()`, `sdm_keyed_table()`, `sdm_tools()` |
-| assemble | Items, Collections, Catalogs, a static catalog on disk, a Parquet index of Items | `sdm_item()`, `sdm_item_from_raster()`, `sdm_asset()`, `sdm_link()`, `sdm_collection()`, `sdm_collection_merge()`, `sdm_catalog()`, `sdm_write()`, `sdm_to_json()`, `sdm_write_catalog()`, `sdm_item_index()` |
+| assemble | Items, Collections, Catalogs, a static catalog on disk, a Parquet index of Items | `sdm_item()`, `sdm_item_from_raster()`, `sdm_asset()`, `sdm_link()`, `sdm_collection()`, `sdm_collection_merge()`, `sdm_catalog()`, `sdm_write()`, `sdm_to_json()`, `sdm_write_catalog()`, `sdm_item_index()`, `sdm_add_area()`, `sdm_add_review()` |
 | diagnostics | the numbers behind response curves, variable importance and evaluation curves, from model objects | `sdm_diagnostics()`, `sdm_response_curve()`, `sdm_roc()`, `sdm_add_diagnostic()`, `sdm_diagnostics_from()` |
 | validate | `valid` (the schema) and `conformant` (the files are what the catalog says), plus advice | `sdm_validate()`, `sdm_conformance()` |
 | odmap | read, check and draft ODMAP protocols through the specification's crosswalk | `sdm_odmap_read()`, `sdm_odmap_check()`, `sdm_odmap_draft()`, `sdm_odmap_crosswalk()` |
@@ -32,10 +42,8 @@ The package is not on CRAN. From GitHub:
 remotes::install_github("oceanmetrics/stacsdm4r")
 ```
 
-The repository, <https://github.com/oceanmetrics/stacsdm4r>, is private for now: until it is
-public this needs a GitHub account with access to it and a personal access token in `GITHUB_PAT`,
-and the documentation site (<https://oceanmetrics.github.io/stacsdm4r/>) is not published. From a
-checkout, `devtools::install("stacsdm4r")` needs neither.
+The documentation site (<https://oceanmetrics.github.io/stacsdm4r/>) is not published yet: the
+help pages of the installed package (`help(package = "stacsdm4r")`) are the reference.
 
 `terra`, `sf` and `arrow` are optional: they are needed by the converters and the item index, not
 by describing, assembling, validating or publishing.
@@ -106,12 +114,12 @@ sdm_validate(catalog, level = "conformant", rashid = "never")
 #>   diagnostics bundle]
 #> ℹ example/items/example-gadus_morhua.json /assets: no reporting-standard record is attached [attach
 #>   an ODMAP or RMMS record as an asset with role report and sdm:report_standard]
-#> ℹ example/items/example-gadus_morhua.json (document): fills 10 of the 20 ODMAP elements the
+#> ℹ example/items/example-gadus_morhua.json (document): fills 10 of the 21 ODMAP elements the
 #>   extension maps directly; not found: Authorship: Study link; Scale of Analysis: Temporal extent;
 #>   Software: Software; Software: Code availability; Predictor variables: Data sources; Predictor
 #>   variables: Temporal extent; Performance statistics: Performance on training data; Performance
-#>   statistics: Performance on test data; Plausibility check: Response shapes; Prediction output:
-#>   Prediction unit [see sdm_odmap_draft()]
+#>   statistics: Performance on test data; Plausibility check: Response shapes; Plausibility check:
+#>   Expert judgement; Prediction output: Prediction unit [see sdm_odmap_draft()]
 ```
 
 An invalid document says where:
@@ -188,6 +196,95 @@ out$items$href
 #> [1] "https://example.org/stac/example/items/example-gadus_morhua.json"
 ```
 
+## Areas and expert reviews
+
+A model is rarely fitted or shown over its whole bounding box. `sdm:areas` names the areas that
+limited it, preferably by identifiers of a gazetteer: where background points were drawn (role
+`background`) and where the surface is kept (role `mask`). `sdm:reviews` records that someone
+who knows the taxon or the region looked at the surface: who, when, a rating from 1 to 5 and a
+comment. `sdm_add_area()` and `sdm_add_review()` add one to an Item that exists and change
+nothing else.
+
+
+``` r
+realms <- sdm_area(
+  roles     = c("background", "mask"),
+  title     = "Marine realms that hold at least one record",
+  scheme    = "marine_realms",
+  gazetteer = "https://example.org/places",
+  ids       = c("marine_realms:3", "marine_realms:11"))
+
+reviewed <- sdm_item(
+  id       = "example-gadus_morhua-gam",
+  props    = sdm_props("probability", "gam", "Example Marine Institute", taxon = "Gadus morhua",
+                       areas = realms),
+  assets   = list(data = sdm_asset("https://example.org/sdm/gadus_morhua.tif")),
+  bbox     = c(-71, 40, -65, 45),
+  datetime = "2019-01-01",
+  version  = "1")
+
+reviewed <- sdm_add_review(reviewed, sdm_review(
+  reviewer = sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097"),
+  date     = "2026-11-20",
+  rating   = 4,
+  comment  = "Core range is right. Suitability at the southern edge is not supported by records.",
+  version  = "1"))
+
+cat(sdm_to_json(reviewed$properties[c("sdm:areas", "sdm:reviews")], arrays = "inline"))
+#> {
+#>   "sdm:areas": [
+#>     {
+#>       "roles": ["background", "mask"],
+#>       "title": "Marine realms that hold at least one record",
+#>       "scheme": "marine_realms",
+#>       "gazetteer": "https://example.org/places",
+#>       "ids": ["marine_realms:3", "marine_realms:11"]
+#>     }
+#>   ],
+#>   "sdm:reviews": [
+#>     {
+#>       "reviewer": {
+#>         "name": "Josiah Carberry",
+#>         "id": "https://orcid.org/0000-0002-1825-0097"
+#>       },
+#>       "date": "2026-11-20",
+#>       "rating": 4,
+#>       "comment": "Core range is right. Suitability at the southern edge is not supported by records.",
+#>       "version": "1"
+#>     }
+#>   ]
+#> }
+sdm_validate(reviewed)$ok
+#> [1] TRUE
+```
+
+A STAC document is public, so a review holds no contact detail. The reviewer is named by a
+persistent identifier (an ORCID iD, an OceanExpert profile, or a URL the publisher issues), and
+an email address is refused before it is written:
+
+
+``` r
+sdm_reviewer("Josiah Carberry", id = "reviewer@example.org")
+#> Error:
+#> ! Reviewer id holds an `@`, as an email address does: the schema rejects it.
+#> ℹ A STAC document is public: keep email addresses and other contact details out of the record.
+#> ℹ Name the reviewer by id: an ORCID iD (<https://orcid.org/0000-0002-1825-0097>), an OceanExpert
+#>   profile URL, or a URL the publisher issues.
+```
+
+The same fields answer three elements of an ODMAP protocol:
+
+
+``` r
+draft <- sdm_odmap_draft(reviewed)
+three <- draft[draft$element_id %in% c("d_bio_11", "a_plausibility_2", "p_output_2"), ]
+data.frame(element = three$element, match = three$match, value = strtrim(three$value, 58))
+#>            element   match                                                      value
+#> 1  Background data partial Marine realms that hold at least one record, marine_realms
+#> 2 Expert judgement  direct Josiah Carberry (https://orcid.org/0000-0002-1825-0097), 2
+#> 3  Post-processing partial Marine realms that hold at least one record, marine_realms
+```
+
 ## The hosted publish API
 
 ```r
@@ -257,8 +354,8 @@ fixtures <- sdm_conformance()
 table(valid = fixtures$valid, schema = fixtures$schema)
 #>        schema
 #> valid   diagnostics-1.1.0 sdm-1.0.0 sdm-1.1.0
-#>   FALSE                 6         4        43
-#>   TRUE                  2         2        13
+#>   FALSE                 6         4        57
+#>   TRUE                  2         2        15
 ```
 
 ## Limits to know

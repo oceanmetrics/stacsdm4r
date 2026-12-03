@@ -23,6 +23,8 @@ sdm_props(
   aggregation = NULL,
   evaluation = NULL,
   sql_template = NULL,
+  areas = NULL,
+  reviews = NULL,
   ...,
   version = "1.1.0",
   check = TRUE
@@ -74,6 +76,12 @@ a list of \code{\link[=sdm_taxon]{sdm_taxon()}} objects; not together with \code
 
 \item{sql_template}{parameterized query that retrieves the surface from a backing store}
 
+\item{areas}{the areas that limited the model (\code{sdm:areas}): one \code{\link[=sdm_area]{sdm_area()}} object or a
+list of them. Since 1.1.0.}
+
+\item{reviews}{expert reviews of the surface (\code{sdm:reviews}): one \code{\link[=sdm_review]{sdm_review()}} object or a
+list of them. Since 1.1.0.}
+
 \item{...}{further fields: a name without a namespace gets the \verb{sdm:} prefix and is checked
 (the \verb{sdm:} namespace is closed); a namespaced name such as \code{"myapp:review_status"} passes
 through}
@@ -83,8 +91,8 @@ Pass the same one as \code{sdm_version} to \code{\link[=sdm_item]{sdm_item()}} a
 
 \item{check}{whether to check the block against the JSON Schema of \code{version} (default
 \code{TRUE}). With \code{FALSE} the block is returned as built, for a caller that validates the whole
-document later with \code{\link[=sdm_validate]{sdm_validate()}}; an \code{env_datetime} that cannot be written is refused
-either way.}
+document later with \code{\link[=sdm_validate]{sdm_validate()}}; an \code{env_datetime} that cannot be written and a
+reviewer with a contact detail are refused either way.}
 }
 \value{
 a named list of \verb{sdm:} fields, ready for \code{\link[=sdm_item]{sdm_item()}} or \code{\link[=sdm_collection]{sdm_collection()}}
@@ -99,6 +107,11 @@ sdm_props("probability", "gam", "Example Marine Institute", "annual",
   taxon        = sdm_taxon("Gadus morhua", "Atlantic cod", authorities = c(worms = 126436)),
   predictors   = list(sdm_predictor("depth", unit = "m", temporal = "static"), "salinity"),
   env_datetime = c(2019, 2019),
-  evaluation   = sdm_evaluation(sdm_metric("auc", 0.88, "cv")))
+  evaluation   = sdm_evaluation(sdm_metric("auc", 0.88, "cv")),
+  areas        = sdm_area("mask", scheme = "fao_areas",
+    gazetteer = "https://example.org/places", ids = c("fao:21", "fao:27")),
+  reviews      = sdm_review(
+    sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097"),
+    date = "2026-11-20", rating = 4))
 }
 \concept{describe}

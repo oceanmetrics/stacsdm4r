@@ -23,10 +23,13 @@ a JSON string
 Arrays stay arrays: \code{jsonlite} turns every vector of length one into a scalar when it
 unboxes, so \code{roles = "data"} would be written as a string. Here the keys that STAC and the
 extension define as arrays (\code{stac_extensions}, \code{roles}, \code{bbox}, \code{keywords}, \code{links},
-\code{sdm:predictors}, \code{sdm:derived_from}, \code{raster:bands}, the arrays of a diagnostics bundle, every
-entry of \code{summaries}, ...) are written as arrays whatever their length, and so is anything
-wrapped in \code{I()}. Empty \code{assets} and \code{properties} are written as objects, \code{NULL} as \code{null},
-and numbers with full precision.
+\code{sdm:predictors}, \code{sdm:derived_from}, \code{raster:bands}, the \code{roles} and \code{ids} of an area, the
+arrays of a diagnostics bundle, every entry of \code{summaries}, ...) are written as arrays
+whatever their length, and so is anything wrapped in \code{I()}. An array of objects, such as
+\code{sdm:areas} and \code{sdm:reviews}, is an unnamed list, which is an array at any length:
+\code{\link[=sdm_props]{sdm_props()}}, \code{\link[=sdm_add_area]{sdm_add_area()}} and \code{\link[=sdm_add_review]{sdm_add_review()}} build it from one object or several.
+An object, such as the \code{reviewer} of a review, stays an object. Empty \code{assets} and
+\code{properties} are written as objects, \code{NULL} as \code{null}, and numbers with full precision.
 }
 \examples{
 doc <- list(type = "Feature", stac_extensions = sdm_extension(), bbox = c(-71, 40, -65, 45),

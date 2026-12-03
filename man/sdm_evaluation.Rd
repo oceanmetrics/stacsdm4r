@@ -12,7 +12,8 @@ sdm_evaluation(..., metrics = NULL, notes = NULL)
 \item{metrics}{the metrics another way: a list of \code{\link[=sdm_metric]{sdm_metric()}} objects, or a data frame with
 the columns \code{name}, \code{value} and optionally \code{partition}, \code{threshold}}
 
-\item{notes}{free text on the evaluation, including expert judgement and known limits}
+\item{notes}{free text on the evaluation and its known limits. A dated judgement of an expert,
+with a rating, goes in \code{sdm:reviews}: see \code{\link[=sdm_review]{sdm_review()}}.}
 }
 \value{
 a named list

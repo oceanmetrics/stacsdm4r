@@ -12,9 +12,25 @@ test_that("the crosswalk is the specification's: 84 elements, each with a match"
   expect_equal(nrow(cw), 84)
   expect_named(cw, c("section", "subsection", "element", "element_id", "optional", "match", "sdm", "stac", "rmms", "note"))
   expect_type(cw$optional, "logical")
-  expect_equal(as.vector(table(cw$match)[c("direct", "partial", "none")]), c(27, 36, 21))
+  expect_equal(as.vector(table(cw$match)[c("direct", "partial", "none")]), c(28, 36, 20))
   expect_false(anyDuplicated(cw$element_id) > 0)
   expect_setequal(unique(cw$section), c("Overview", "Data", "Model", "Assessment", "Prediction"))
+})
+
+test_that("the crosswalk maps background, expert judgement and post-processing to sdm:areas and sdm:reviews", {
+  cw  <- sdm_odmap_crosswalk()
+  row <- function(id) cw[cw$element_id == id, ]
+  expect_equal(row("d_bio_11")$match, "partial")
+  expect_equal(row("d_bio_11")$sdm, "sdm:areas with role background")
+  expect_equal(row("a_plausibility_2")$match, "direct")
+  expect_equal(row("a_plausibility_2")$sdm, "sdm:reviews; sdm:evaluation.notes")
+  expect_equal(row("p_output_2")$match, "partial")
+  expect_equal(row("p_output_2")$sdm, "sdm:areas with role mask; sdm:method_detail")
+  # the check carries the same cells, so a producer sees where each answer belongs
+  chk <- sdm_odmap_check(fx_odmap(c("o_objective_1", "d_bio_11", "a_plausibility_2"), c("Prediction and mapping", "", "")))
+  expect_equal(chk$sdm[chk$element_id == "d_bio_11"], "sdm:areas with role background")
+  expect_equal(chk$sdm[chk$element_id == "a_plausibility_2"], "sdm:reviews; sdm:evaluation.notes")
+  expect_equal(chk$status[chk$element_id %in% c("d_bio_11", "a_plausibility_2")], c("missing", "missing"))
 })
 
 test_that("a protocol is read and matched to the crosswalk; empty cells are NA", {
@@ -112,6 +128,67 @@ test_that("draft: fields of an Item land in the elements the crosswalk maps them
   cw <- sdm_odmap_crosswalk()
   empty <- cw$element_id[!nzchar(cw$sdm) & !nzchar(cw$stac)]
   expect_true(all(is.na(v[empty])))
+})
+
+test_that("draft: areas answer background and post-processing by their role", {
+  realms <- sdm_area(c("background", "mask"), title = "Marine realms with a record", scheme = "marine_realms",
+                     gazetteer = "https://example.org/places", ids = list("marine_realms:3", 11),
+                     description = "Realms that hold a record.")
+  range  <- sdm_area("mask", scheme = "iucn_range", asset = "range")
+  buffer <- sdm_area("background", href = "https://example.org/sdm/buffer.parquet")
+  v <- function(...) {
+    d <- sdm_odmap_draft(fx_item(props = fx_props(areas = list(...))))
+    stats::setNames(d$value, d$element_id)
+  }
+  both <- v(realms, range)
+  realms_txt <- "Marine realms with a record, marine_realms (marine_realms:3, 11 in https://example.org/places): Realms that hold a record."
+  expect_equal(both[["d_bio_11"]], realms_txt)
+  expect_equal(both[["p_output_2"]], paste0(realms_txt, " | iucn_range (asset range)"))
+  # an area with one role answers one element; an area without a name is an area
+  one <- v(buffer)
+  expect_equal(one[["d_bio_11"]], "area (https://example.org/sdm/buffer.parquet)")
+  expect_true(is.na(one[["p_output_2"]]))
+  # the free text of the method stays next to the mask
+  d <- sdm_odmap_draft(fx_item(props = fx_props(areas = range, method_detail = "clipped to the range")))
+  expect_equal(d$value[d$element_id == "p_output_2"], "sdm:areas with role mask: iucn_range (asset range); sdm:method_detail: clipped to the range")
+  expect_true(is.na(d$value[d$element_id == "d_bio_11"]))
+})
+
+test_that("draft: reviews answer expert judgement, next to the notes of the evaluation", {
+  full  <- sdm_review(sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097", "Example Marine Institute"),
+                      "2026-11-20", rating = 4, comment = "Core range is right.", version = "7")
+  quiet <- sdm_review(sdm_reviewer(id = "https://example.org/reviewers/r-0042"), "2026-11-21")
+  value <- function(...) {
+    d <- sdm_odmap_draft(fx_item(props = fx_props(...)))
+    d$value[d$element_id == "a_plausibility_2"]
+  }
+  full_txt <- "Josiah Carberry (https://orcid.org/0000-0002-1825-0097), 2026-11-20, rating 4 of 5, version 7: Core range is right."
+  expect_equal(value(reviews = full), full_txt)
+  expect_equal(value(reviews = list(full, quiet)), paste0(full_txt, " | https://example.org/reviewers/r-0042, 2026-11-21"))
+  expect_equal(value(reviews = sdm_review(sdm_reviewer(affiliation = "Example Marine Institute"), "2026-11-22", rating = 2)),
+               "reviewer, 2026-11-22, rating 2 of 5")
+  expect_equal(value(reviews = full, evaluation = sdm_evaluation(notes = "plausible")),
+               paste0("sdm:reviews: ", full_txt, "; sdm:evaluation.notes: plausible"))
+  expect_true(is.na(value()))
+})
+
+test_that("draft: the bundled example with an area and a review fills the three elements the crosswalk changed", {
+  d <- sdm_odmap_draft(sdm_example("item-am-static.json"))
+  v <- stats::setNames(d$value, d$element_id)
+  expect_true(is.na(v[["d_bio_11"]]))
+  expect_match(v[["p_output_2"]], "^FAO major fishing areas where the species is recorded, fao_areas \\(fao:21, fao:27 in https://example.org/places\\)")
+  expect_match(v[["a_plausibility_2"]], "^Josiah Carberry \\(https://orcid.org/0000-0002-1825-0097\\), 2026-11-20, rating 4 of 5, version 7: ")
+  expect_equal(d$match[d$element_id %in% c("d_bio_11", "a_plausibility_2", "p_output_2")], c("partial", "direct", "partial"))
+})
+
+test_that("coverage: expert judgement is a directly mapped element, filled by a review or by the notes", {
+  doc   <- function(...) jsonlite::fromJSON(sdm_to_json(fx_item(props = fx_props(...))), simplifyVector = FALSE)
+  label <- "Plausibility check: Expert judgement"
+  expect_true(label %in% stacsdm4r:::odmap_coverage(doc())$missing)
+  expect_false(label %in% stacsdm4r:::odmap_coverage(doc(reviews = sdm_review("Josiah Carberry", "2026-11-20")))$missing)
+  expect_false(label %in% stacsdm4r:::odmap_coverage(doc(evaluation = sdm_evaluation(notes = "plausible")))$missing)
+  expect_equal(stacsdm4r:::odmap_coverage(doc(reviews = sdm_review("Josiah Carberry", "2026-11-20")))$n,
+               stacsdm4r:::odmap_coverage(doc())$n)
 })
 
 test_that("draft: taxa and aggregation of a richness surface; a Catalog is refused", {

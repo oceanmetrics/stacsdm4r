@@ -167,6 +167,32 @@ odmap_text <- function(values) {
   if (!length(txt)) character() else paste(txt, collapse = ", ")
 }
 
+# an Area Object as text: its name, then where its geometry is, then how it was made
+odmap_area_text <- function(a) {
+  where <- c(
+    if (length(a$ids)) paste0(paste(unlist(a$ids), collapse = ", "), if (is_string(a$gazetteer)) paste(" in", a$gazetteer)),
+    if (is_string(a$asset)) paste("asset", a$asset),
+    if (is_string(a$href)) a$href)
+  label <- c(a$title, if (is_string(a$scheme)) a$scheme)
+  paste0(
+    if (length(label)) paste(label, collapse = ", ") else "area",
+    if (length(where)) paste0(" (", paste(where, collapse = "; "), ")"),
+    if (is_string(a$description)) paste0(": ", a$description))
+}
+
+# a Review Object as text: who, when, the rating, the version reviewed, then the comment
+odmap_review_text <- function(r) {
+  who <- r$reviewer
+  who <- if (is.list(who)) c(who$name, if (is_string(who$id)) if (is.null(who$name)) who$id else paste0("(", who$id, ")"))
+  paste0(
+    paste(c(
+      if (length(who)) paste(who, collapse = " ") else "reviewer",
+      r$date,
+      if (!is.null(r$rating)) paste("rating", r$rating, "of 5"),
+      if (!is.null(r$version)) paste("version", r$version)), collapse = ", "),
+    if (is_string(r$comment)) paste0(": ", r$comment))
+}
+
 # walk a dotted path with [] for arrays, e.g. "sdm:predictors[].importance"; a string entry of
 # sdm:predictors stands for an object with only a name
 path_values <- function(node, segments) {
@@ -232,6 +258,13 @@ odmap_resolve <- function(doc, expr) {
         hit <- Filter(function(a) is.list(a) && identical(a[["sdm:diagnostic"]], k), doc$assets %||% list())
         put(paste("sdm:diagnostic", k), lapply(hit, function(a) paste0(a$href, if (!is.null(a[["sdm:predictor"]])) paste0(" (", a[["sdm:predictor"]], ")") else "")))
       }
+    } else if (grepl("^sdm:areas with role ", token)) {
+      role  <- sub("^sdm:areas with role ", "", token)
+      areas <- Filter(function(a) is.list(a) && role %in% unlist(a$roles), field_values(doc, "sdm:areas[]"))
+      if (length(areas)) put(token, list(paste(vapply(areas, odmap_area_text, character(1)), collapse = " | ")))
+    } else if (identical(token, "sdm:reviews")) {
+      reviews <- Filter(is.list, field_values(doc, "sdm:reviews[]"))
+      if (length(reviews)) put(token, list(paste(vapply(reviews, odmap_review_text, character(1)), collapse = " | ")))
     } else if (grepl("^sdm:evaluation\\.metrics\\[\\] with partition ", token)) {
       parts   <- trimws(strsplit(sub("^.* with partition ", "", token), " or ")[[1]])
       metrics <- field_values(doc, "sdm:evaluation.metrics[]")

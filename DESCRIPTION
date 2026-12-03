@@ -1,6 +1,6 @@
 Package: stacsdm4r
 Title: Describe, Convert, Assemble, Validate and Publish Species Distribution Models as STAC
-Version: 0.1.0
+Version: 0.2.0
 Authors@R: 
     person("Ocean Metrics", email = "info@oceanmetrics.io", role = c("aut", "cre", "cph"))
 Description: Tools for the 'sdm' extension of the SpatioTemporal Asset Catalog

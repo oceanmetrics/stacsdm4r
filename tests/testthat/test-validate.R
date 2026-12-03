@@ -308,6 +308,69 @@ test_that("advice: spatial keys and the deprecated sdm:h3_resolution", {
   expect_true("h3-resolution-deprecated" %in% rules(sdm_validate(fx_item(props = fx_props(h3_resolution = 5L)))))
 })
 
+test_that("advice: an area gives a geometry a client can fetch", {
+  it <- function(...) fx_item(props = fx_props(areas = list(...)), assets = list(
+    data = asset(), range = sdm_asset("https://example.org/sdm/range.parquet", roles = "area")))
+  # nothing to fetch: no gazetteer with ids, no asset, no href
+  v <- sdm_validate(it(sdm_area("mask", title = "Shelf", scheme = "buffer", description = "Within 50 km of a record.")))
+  expect_true(v$ok)
+  expect_equal(v$advice$pointer[v$advice$rule == "area-geometry"], "/properties/sdm:areas/0")
+  expect_match(v$advice$message[v$advice$rule == "area-geometry"], "area 'Shelf' gives no geometry a client can fetch", fixed = TRUE)
+  expect_match(v$advice$hint[v$advice$rule == "area-geometry"], "gazetteer with ids (preferred), or asset", fixed = TRUE)
+  # half of the pair is not a geometry: ids without their gazetteer, a gazetteer without ids
+  expect_true("area-geometry" %in% rules(sdm_validate(it(sdm_area("mask", ids = c(3, 11))))))
+  expect_true("area-geometry" %in% rules(sdm_validate(it(sdm_area("mask", gazetteer = "https://example.org/places")))))
+  # each of the three ways is enough
+  for (a in list(sdm_area("mask", gazetteer = "https://example.org/places", ids = "fao:21"),
+                 sdm_area("mask", asset = "range"),
+                 sdm_area("background", href = "https://example.org/sdm/background.parquet"))) {
+    expect_false("area-geometry" %in% rules(sdm_validate(it(a))))
+  }
+  # one piece of advice per area that lacks it, at its own pointer
+  two <- sdm_validate(it(sdm_area("mask", asset = "range"), sdm_area("background"), sdm_area("mask", scheme = "eez")))
+  expect_equal(two$advice$pointer[two$advice$rule == "area-geometry"], c("/properties/sdm:areas/1", "/properties/sdm:areas/2"))
+  expect_match(two$advice$message[two$advice$rule == "area-geometry"][1], "area 'background'", fixed = TRUE)
+  # an Item without areas is not asked for any
+  expect_false(any(grepl("^area-", rules(sdm_validate(fx_item())))))
+})
+
+test_that("advice: an area names an asset the document has", {
+  it <- function(key) fx_item(props = fx_props(areas = sdm_area("mask", scheme = "iucn_range", asset = key)), assets = list(
+    data = asset(), range = sdm_asset("https://example.org/sdm/range.parquet", roles = "area")))
+  v <- sdm_validate(it("ranges"))
+  expect_true(v$ok)
+  expect_equal(v$advice$pointer[v$advice$rule == "area-asset"], "/properties/sdm:areas/0/asset")
+  expect_match(v$advice$message[v$advice$rule == "area-asset"], "area 'iucn_range' names the asset 'ranges', which this document does not have", fixed = TRUE)
+  expect_false("area-geometry" %in% rules(v))
+  expect_false("area-asset" %in% rules(sdm_validate(it("range"))))
+  # in a Collection the key can be one of item_assets, an asset every Item has
+  coll <- sdm_collection("example", "Example surfaces", props = fx_props(areas = sdm_area("mask", asset = "range")),
+                         item_assets = list(range = list(type = "application/vnd.apache.parquet", roles = list("area"))))
+  expect_false("area-asset" %in% rules(sdm_validate(coll)))
+  coll$item_assets <- NULL
+  w <- sdm_validate(coll)
+  expect_equal(w$advice$pointer[w$advice$rule == "area-asset"], "/sdm:areas/0/asset")
+})
+
+test_that("a contact detail in a review is invalid, and the error says so in words", {
+  item <- fx_item()
+  item$properties[["sdm:reviews"]] <- list(list(reviewer = list(name = "reviewer@example.org"), date = "2026-11-20"))
+  v <- sdm_validate(item)
+  expect_false(v$ok)
+  expect_equal(v$errors$pointer, "/properties/sdm:reviews/0/reviewer/name")
+  expect_match(v$errors$message, "holds an @: a review is public and holds no contact detail", fixed = TRUE)
+  expect_match(v$errors$message, "ORCID iD, OceanExpert profile", fixed = TRUE)
+  item$properties[["sdm:reviews"]][[1]]$reviewer <- list(name = "Josiah Carberry", affiliation = "info@example.org")
+  expect_equal(sdm_validate(item)$errors$pointer, "/properties/sdm:reviews/0/reviewer/affiliation")
+  item$properties[["sdm:reviews"]][[1]]$reviewer <- list(id = "mailto:reviewer@example.org")
+  w <- sdm_validate(item)
+  expect_equal(w$errors$pointer, "/properties/sdm:reviews/0/reviewer/id")
+  expect_match(w$errors$message, "must be an http(s) URL without an @", fixed = TRUE)
+  expect_equal(w$errors$rule, "schema:pattern")
+  item$properties[["sdm:reviews"]][[1]]$reviewer <- list(id = "https://orcid.org/0000-0002-1825-0097")
+  expect_true(sdm_validate(item)$ok)
+})
+
 test_that("advice: taxa, reports, version and checksum", {
   v <- sdm_validate(fx_item(props = sdm_props("probability", "gam", "x")))
   expect_true(all(c("taxon-missing", "report-missing", "version-missing", "checksum-missing", "odmap-coverage") %in% rules(v)))

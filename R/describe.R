@@ -131,6 +131,10 @@ stop_no_datetime <- function(value, hint = NULL) {
 #' @param aggregation a [sdm_aggregation()] object
 #' @param evaluation a [sdm_evaluation()] object
 #' @param sql_template parameterized query that retrieves the surface from a backing store
+#' @param areas the areas that limited the model (`sdm:areas`): one [sdm_area()] object or a
+#'   list of them. Since 1.1.0.
+#' @param reviews expert reviews of the surface (`sdm:reviews`): one [sdm_review()] object or a
+#'   list of them. Since 1.1.0.
 #' @param ... further fields: a name without a namespace gets the `sdm:` prefix and is checked
 #'   (the `sdm:` namespace is closed); a namespaced name such as `"myapp:review_status"` passes
 #'   through
@@ -138,8 +142,8 @@ stop_no_datetime <- function(value, hint = NULL) {
 #'   Pass the same one as `sdm_version` to [sdm_item()] and [sdm_collection()].
 #' @param check whether to check the block against the JSON Schema of `version` (default
 #'   `TRUE`). With `FALSE` the block is returned as built, for a caller that validates the whole
-#'   document later with [sdm_validate()]; an `env_datetime` that cannot be written is refused
-#'   either way.
+#'   document later with [sdm_validate()]; an `env_datetime` that cannot be written and a
+#'   reviewer with a contact detail are refused either way.
 #' @return a named list of `sdm:` fields, ready for [sdm_item()] or [sdm_collection()]
 #' @examples
 #' sdm_props("probability", "gam", "Example Marine Institute", "annual",
@@ -147,7 +151,12 @@ stop_no_datetime <- function(value, hint = NULL) {
 #'   taxon        = sdm_taxon("Gadus morhua", "Atlantic cod", authorities = c(worms = 126436)),
 #'   predictors   = list(sdm_predictor("depth", unit = "m", temporal = "static"), "salinity"),
 #'   env_datetime = c(2019, 2019),
-#'   evaluation   = sdm_evaluation(sdm_metric("auc", 0.88, "cv")))
+#'   evaluation   = sdm_evaluation(sdm_metric("auc", 0.88, "cv")),
+#'   areas        = sdm_area("mask", scheme = "fao_areas",
+#'     gazetteer = "https://example.org/places", ids = c("fao:21", "fao:27")),
+#'   reviews      = sdm_review(
+#'     sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097"),
+#'     date = "2026-11-20", rating = 4))
 #' @export
 #' @concept describe
 sdm_props <- function(response_type, method, source_authority, temporal_interval = "static",
@@ -155,7 +164,7 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
                       derived_from = NULL, predictors = NULL, env_datetime = NULL,
                       climatological = NULL, month = NULL, season = NULL, taxon = NULL,
                       taxa = NULL, aggregation = NULL, evaluation = NULL, sql_template = NULL,
-                      ..., version = "1.1.0", check = TRUE) {
+                      areas = NULL, reviews = NULL, ..., version = "1.1.0", check = TRUE) {
   version <- check_version(version)
   stopifnot(is.logical(check), length(check) == 1, !is.na(check))
   if (is.character(taxon)) taxon <- sdm_taxon(taxon, version = version, check = check)
@@ -166,6 +175,10 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
     env_datetime <- I(c(as_env_datetime(env_datetime[[1]]), as_env_datetime(env_datetime[[2]], end = TRUE)))
   }
   if (!is.null(month) && is.numeric(month) && all(month == round(month))) month <- as.integer(month)
+  areas   <- as_objects(areas, "roles", "areas", "sdm_area()")
+  reviews <- as_objects(reviews, "reviewer", "reviews", "sdm_review()")
+  # the contact rule is said in words before the schema says it as a pattern
+  for (r in reviews) if (is.list(r) && !is.null(r$reviewer)) check_reviewer(r$reviewer)
   props <- compact(list(
     `sdm:response_type`     = response_type,
     `sdm:value_unit`        = value_unit,
@@ -183,6 +196,8 @@ sdm_props <- function(response_type, method, source_authority, temporal_interval
     `sdm:taxa`              = taxa,
     `sdm:aggregation`       = aggregation,
     `sdm:evaluation`        = evaluation,
+    `sdm:areas`             = areas,
+    `sdm:reviews`           = reviews,
     `sdm:sql_template`      = sql_template))
   # a null inside env_datetime is an open end, so it is added after the nulls are dropped
   if (!is.null(env_datetime)) props[["sdm:env_datetime"]] <- env_datetime
@@ -305,7 +320,8 @@ sdm_metric <- function(name, value, partition = NULL, threshold = NULL) {
 #' @param ... [sdm_metric()] objects
 #' @param metrics the metrics another way: a list of [sdm_metric()] objects, or a data frame with
 #'   the columns `name`, `value` and optionally `partition`, `threshold`
-#' @param notes free text on the evaluation, including expert judgement and known limits
+#' @param notes free text on the evaluation and its known limits. A dated judgement of an expert,
+#'   with a rating, goes in `sdm:reviews`: see [sdm_review()].
 #' @return a named list
 #' @examples
 #' sdm_evaluation(
@@ -381,6 +397,218 @@ sdm_spatial_key <- function(column, scheme = NULL, resolution = NULL, href = NUL
   key <- compact(list(column = column, scheme = scheme, resolution = resolution, href = href))
   check_fields(list(`sdm:spatial_key` = key), what = "Spatial Key Object")
   key
+}
+
+# areas and reviews ----
+
+# one object or a list of them, as the unnamed list a json array is written from. `key` is the
+# required key of the object, which tells one object from a named list of objects.
+as_objects <- function(x, key, arg, maker) {
+  if (is.null(x)) return(NULL)
+  if (!is.list(x) || is.data.frame(x)) {
+    stop("`", arg, "` must be one ", maker, " object or a list of them.", call. = FALSE)
+  }
+  one <- !is.null(names(x)) && (key %in% names(x) || !all(vapply(x, is.list, logical(1))))
+  if (one) list(x) else unname(x)
+}
+
+# identifiers of areas in a gazetteer: strings and whole numbers, each kept as what it is
+as_area_ids <- function(ids) {
+  if (is.null(ids)) return(NULL)
+  if (is.factor(ids)) ids <- as.character(ids)
+  bad <- "`ids` must be strings or whole numbers: the identifiers of the areas in the gazetteer."
+  if (!length(ids) || !(is.atomic(ids) || is.list(ids))) stop(bad, call. = FALSE)
+  lapply(unname(as.list(ids)), function(v) {
+    if (length(v) != 1 || is.na(v)) stop(bad, call. = FALSE)
+    if (is.character(v)) return(v)
+    if (is.numeric(v) && v == round(v)) return(if (abs(v) <= .Machine$integer.max) as.integer(v) else v)
+    stop(bad, call. = FALSE)
+  })
+}
+
+#' Area Object
+#'
+#' One area that limited the model, for `sdm:areas`: where background or pseudo-absence points
+#' were drawn (role `background`), or where the predicted surface is kept (role `mask`). With
+#' it a reader does not take "no value here" for "not suitable here".
+#'
+#' Give the geometry in a form a client can fetch: `gazetteer` with `ids` when the areas are
+#' entries of a gazetteer (preferred: the same identifiers then mean the same polygons in every
+#' catalog), otherwise `asset` (the key of an asset with role `area`) or `href`.
+#' [sdm_validate()] advises when an area has none of them.
+#'
+#' @param roles what the area was used for (open vocabulary), one or more of `"background"`
+#'   (background or pseudo-absence points were drawn inside it) and `"mask"` (the predicted
+#'   surface is kept only inside it)
+#' @param title name of the area or of the set of areas
+#' @param description how the area was chosen or made, e.g. the regions that hold at least one
+#'   record, or a buffer distance
+#' @param scheme the set of areas it comes from (open vocabulary): `"marine_realms"`,
+#'   `"fao_areas"`, `"iucn_range"`, `"worms_distribution"`, `"eez"`, `"lme"`, `"meow"`, and for
+#'   areas computed from the records `"buffer"`, `"convex_hull"`
+#' @param gazetteer URL of the gazetteer in which `ids` resolve to geometries
+#' @param ids identifiers of the areas within the gazetteer: a character vector, whole numbers
+#'   (written as integers), or a list that mixes the two
+#' @param asset key of an asset in the same Item or Collection, with role `"area"`, that holds
+#'   the geometry
+#' @param href URL of the geometry, or of the dataset it was taken from
+#' @param citation reference for the set of areas, with its DOI where there is one
+#' @return a named list; `roles` and `ids` are lists, so that they are written as JSON arrays
+#'   whatever their length
+#' @examples
+#' sdm_area(c("background", "mask"), title = "Marine realms that hold at least one record",
+#'   scheme = "marine_realms", gazetteer = "https://example.org/places",
+#'   ids = c("marine_realms:3", "marine_realms:11"))
+#' sdm_area("mask", scheme = "iucn_range", asset = "range")
+#' @seealso [sdm_add_area()] to add one to an Item that exists
+#' @export
+#' @concept describe
+sdm_area <- function(roles, title = NULL, description = NULL, scheme = NULL, gazetteer = NULL,
+                     ids = NULL, asset = NULL, href = NULL, citation = NULL) {
+  if (missing(roles) || !is.character(roles) || !length(roles) || anyNA(roles) || any(!nzchar(roles))) {
+    stop("`roles` must name at least one role of the area, e.g. \"background\" or \"mask\".", call. = FALSE)
+  }
+  area <- compact(list(
+    roles       = as.list(unname(roles)),
+    title       = title,
+    description = description,
+    scheme      = scheme,
+    gazetteer   = gazetteer,
+    ids         = as_area_ids(ids),
+    asset       = asset,
+    href        = href,
+    citation    = citation))
+  check_fields(list(`sdm:areas` = list(area)), what = "Area Object")
+  area
+}
+
+# a review is public: who reviewed is said by a name, an identifier and an organisation, never
+# by a way to reach them
+REVIEWER_KEYS <- c("name", "id", "affiliation")
+
+# `problem` is cli text that ends the sentence "Reviewer <key> ..."; `hint` is plain text
+stop_contact <- function(key, problem, hint = NULL) {
+  cli::cli_abort(c(
+    paste("Reviewer {.field {key}}", problem),
+    "i" = "A STAC document is public: keep email addresses and other contact details out of the record.",
+    "i" = "Name the reviewer by {.field id}: an ORCID iD ({.url https://orcid.org/0000-0002-1825-0097}), an OceanExpert profile URL, or a URL the publisher issues.",
+    if (!is.null(hint)) c("i" = "{hint}")),
+    class = c("sdm_contact_detail", "sdm_invalid"), field = key, call = NULL)
+}
+
+# the rules of a Reviewer Object, said in words; the values are not repeated in the message
+check_reviewer <- function(reviewer) {
+  if (!is.list(reviewer) || is.null(names(reviewer)) || !length(reviewer)) {
+    stop("a reviewer needs at least one of `name`, `id` and `affiliation`: see sdm_reviewer().", call. = FALSE)
+  }
+  extra <- setdiff(names(reviewer), REVIEWER_KEYS)
+  if (length(extra)) {
+    stop_contact(extra[1], "is not a field of a reviewer: it holds {.field name}, {.field id} and {.field affiliation} only.")
+  }
+  for (k in names(reviewer)) {
+    v <- reviewer[[k]]
+    if (!is_string(v)) stop("reviewer `", k, "` must be one non-empty string.", call. = FALSE)
+    if (grepl("@", v, fixed = TRUE)) {
+      stop_contact(k, "holds an {.code @}, as an email address does: the schema rejects it.")
+    }
+  }
+  id <- reviewer$id
+  if (!is.null(id) && !grepl("^https?://[^[:space:]]+$", id)) {
+    stop_contact("id", "must be an {.code http(s)} URL.",
+      if (grepl("^[0-9]{4}-[0-9]{4}-[0-9]{4}-[0-9]{3}[0-9Xx]$", id)) paste0("Write the ORCID iD as a URL: https://orcid.org/", id))
+  }
+  invisible(reviewer)
+}
+
+#' Reviewer Object
+#'
+#' Who reviewed a surface, for [sdm_review()]. A STAC document is public, so a reviewer is named
+#' by a persistent identifier and never by a contact detail: an `@` in any of the three fields
+#' is refused (as the schema refuses it), and `id` must be an `http(s)` URL. The publisher keeps
+#' the contact details it collected with the review outside the catalog; a reviewer who wants to
+#' be found publishes their own contact on their ORCID or OceanExpert profile. A reviewer who
+#' does not want to be named is recorded by a publisher-issued `id` alone.
+#'
+#' @param name name as the reviewer wants it shown
+#' @param id persistent identifier of the reviewer as an `http(s)` URL: an ORCID iD
+#'   (`"https://orcid.org/0000-0002-1825-0097"`), an OceanExpert profile URL, or a URL the
+#'   publisher issues
+#' @param affiliation organisation of the reviewer
+#' @return a named list with at least one of `name`, `id`, `affiliation`
+#' @examples
+#' sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097",
+#'   "Example Marine Institute")
+#' sdm_reviewer(id = "https://example.org/reviewers/r-0042")
+#' @export
+#' @concept describe
+sdm_reviewer <- function(name = NULL, id = NULL, affiliation = NULL) {
+  reviewer <- compact(list(name = name, id = id, affiliation = affiliation))
+  check_reviewer(reviewer)
+  reviewer
+}
+
+# the day of a review as YYYY-MM-DD
+as_review_date <- function(date) {
+  bad <- "`date` must be one day: a Date, a POSIXct, or text that starts with YYYY-MM-DD."
+  if (length(date) != 1 || is.na(date)) stop(bad, call. = FALSE)
+  if (inherits(date, c("Date", "POSIXt"))) return(format(date, "%Y-%m-%d"))
+  if (!is.character(date)) stop(bad, call. = FALSE)
+  date <- trimws(date)
+  if (!grepl("^[0-9]{4}-[0-9]{2}-[0-9]{2}([Tt ].*)?$", date)) stop(bad, call. = FALSE)
+  day <- substr(date, 1, 10)
+  if (is.na(as.Date(day, format = "%Y-%m-%d"))) stop("`date` '", day, "' is not a day of the calendar.", call. = FALSE)
+  day
+}
+
+#' Review Object
+#'
+#' One expert review of a surface, for `sdm:reviews`: a judgement by someone who knows the taxon
+#' or the region on whether the map is believable, next to the statistics of
+#' [sdm_evaluation()]. A review with neither `rating` nor `comment` only states that the surface
+#' was looked at.
+#'
+#' A review does not carry over to a new run of the model: give `version`, the `version` of the
+#' Item that was reviewed.
+#'
+#' @param reviewer who reviewed: a [sdm_reviewer()] object, or one string, taken as the `id`
+#'   when it is an `http(s)` URL and as the `name` otherwise. No contact details: see
+#'   [sdm_reviewer()].
+#' @param date day of the review: a `Date`, a `POSIXct` (its day in its own time zone) or text
+#'   that starts with `YYYY-MM-DD`; default today. It is written as `YYYY-MM-DD`.
+#' @param rating stars, a whole number from `1` (the surface does not match what the reviewer
+#'   knows of the distribution) to `5` (it matches it)
+#' @param comment what the reviewer found: where the surface is right, where it is wrong
+#' @param version the `version` of the Item that was reviewed (version extension)
+#' @return a named list
+#' @examples
+#' sdm_review(
+#'   sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097"),
+#'   date = "2026-11-20", rating = 4, version = "7",
+#'   comment = "Core range is right. Suitability at the southern edge is not supported by records.")
+#' @seealso [sdm_add_review()] to add one to an Item that exists
+#' @export
+#' @concept describe
+sdm_review <- function(reviewer, date = Sys.Date(), rating = NULL, comment = NULL, version = NULL) {
+  if (missing(reviewer)) stop("`reviewer` is needed: who reviewed, see sdm_reviewer().", call. = FALSE)
+  if (is.character(reviewer)) {
+    stopifnot("`reviewer` as text is one string: a name, or an id URL" = length(reviewer) == 1)
+    reviewer <- if (is_url(reviewer)) list(id = reviewer) else list(name = reviewer)
+  }
+  check_reviewer(reviewer)
+  if (!is.null(rating)) {
+    if (!is.numeric(rating) || length(rating) != 1 || is.na(rating) || rating != round(rating) || rating < 1 || rating > 5) {
+      stop("`rating` must be a whole number from 1 to 5.", call. = FALSE)
+    }
+    rating <- as.integer(rating)
+  }
+  review <- compact(list(
+    reviewer = unclass(reviewer)[intersect(REVIEWER_KEYS, names(reviewer))],
+    date     = as_review_date(date),
+    rating   = rating,
+    comment  = comment,
+    version  = if (!is.null(version)) as.character(version)))
+  check_fields(list(`sdm:reviews` = list(review)), what = "Review Object")
+  review
 }
 
 # from model metadata ----

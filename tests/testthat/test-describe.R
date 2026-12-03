@@ -164,6 +164,185 @@ test_that("Aggregation and Spatial Key Objects check their one required key and 
   expect_error(sdm_spatial_key(""), "column")
 })
 
+# areas ----
+fx_orcid <- "https://orcid.org/0000-0002-1825-0097"
+
+# the message of an error on one line, whatever the width it was wrapped to
+msg_of <- function(expr) gsub("\\s+", " ", cli::ansi_strip(conditionMessage(tryCatch(expr, error = identity))))
+
+test_that("Area Object: roles are required and stay an array; the other keys are optional", {
+  a <- sdm_area("mask")
+  expect_equal(a, list(roles = list("mask")))
+  expect_equal(sdm_to_json(a, pretty = FALSE), '{"roles":["mask"]}')
+  full <- sdm_area(c("background", "mask"), "Marine realms with a record", "Realms that hold a record.",
+                   "marine_realms", "https://example.org/places", c("marine_realms:3", "marine_realms:11"),
+                   href = "https://example.org/places/marine_realms.parquet", citation = "Example et al. (2020).")
+  expect_named(full, c("roles", "title", "description", "scheme", "gazetteer", "ids", "href", "citation"))
+  expect_equal(full$roles, list("background", "mask"))
+  expect_equal(sdm_area("mask", scheme = "iucn_range", asset = "range")$asset, "range")
+  expect_error(sdm_area(), "roles")
+  expect_error(sdm_area(character()), "at least one role")
+  expect_error(sdm_area(""), "at least one role")
+  expect_error(sdm_area(NA_character_), "at least one role")
+  expect_error(sdm_area(1), "at least one role")
+  # the schema checks the rest
+  expect_error(sdm_area("mask", title = ""), "title", class = "sdm_invalid")
+  expect_error(sdm_area("mask", gazetteer = 3), "gazetteer", class = "sdm_invalid")
+})
+
+test_that("Area Object: ids are strings or whole numbers, each kept as what it is, and stay an array", {
+  expect_identical(sdm_area("mask", ids = c("fao:21", "fao:27"))$ids, list("fao:21", "fao:27"))
+  expect_identical(sdm_area("mask", ids = c(a = 3, b = 11))$ids, list(3L, 11L))
+  mixed <- sdm_area("mask", gazetteer = "https://example.org/places", ids = list("marine_realms:3", 11))
+  expect_identical(mixed$ids, list("marine_realms:3", 11L))
+  expect_match(sdm_to_json(mixed, pretty = FALSE), '"ids":["marine_realms:3",11]', fixed = TRUE)
+  expect_match(sdm_to_json(sdm_area("mask", ids = 3), pretty = FALSE), '"ids":[3]', fixed = TRUE)
+  expect_match(sdm_to_json(sdm_area("mask", ids = "fao:21"), pretty = FALSE), '"ids":["fao:21"]', fixed = TRUE)
+  # jsonlite alone writes the same arrays, as the object holds lists
+  expect_equal(as.character(jsonlite::toJSON(sdm_area("mask", ids = 3), auto_unbox = TRUE)), '{"roles":["mask"],"ids":[3]}')
+  # an identifier too large for an R integer is still written as a whole number
+  expect_match(sdm_to_json(sdm_area("mask", ids = 1e10), pretty = FALSE), '"ids":[10000000000]', fixed = TRUE)
+  expect_error(sdm_area("mask", ids = 1.5), "strings or whole numbers")
+  expect_error(sdm_area("mask", ids = TRUE), "strings or whole numbers")
+  expect_error(sdm_area("mask", ids = c("a", NA)), "strings or whole numbers")
+  expect_error(sdm_area("mask", ids = character()), "strings or whole numbers")
+  expect_error(sdm_area("mask", ids = list(c("a", "b"))), "strings or whole numbers")
+})
+
+# reviews ----
+test_that("Reviewer Object: name, id, affiliation, at least one of them", {
+  r <- sdm_reviewer("Josiah Carberry", fx_orcid, "Example Marine Institute")
+  expect_equal(r, list(name = "Josiah Carberry", id = fx_orcid, affiliation = "Example Marine Institute"))
+  expect_equal(sdm_reviewer(id = "https://example.org/reviewers/r-0042"), list(id = "https://example.org/reviewers/r-0042"))
+  expect_equal(sdm_reviewer(affiliation = "Example Marine Institute"), list(affiliation = "Example Marine Institute"))
+  expect_error(sdm_reviewer(), "at least one of `name`, `id` and `affiliation`")
+  expect_error(sdm_reviewer(name = ""), "one non-empty string")
+  expect_error(sdm_reviewer(name = c("A", "B")), "one non-empty string")
+})
+
+test_that("Reviewer Object: an @ in any field is refused, and the error says what to use instead", {
+  mail <- "reviewer@example.org"
+  for (args in list(list(name = mail), list(name = "Josiah Carberry", affiliation = paste("Example Marine Institute,", mail)),
+                    list(id = mail), list(id = paste0("mailto:", mail)), list(id = paste0("https://reviewer@example.org/me")))) {
+    e <- tryCatch(do.call(sdm_reviewer, args), error = identity)
+    expect_true(inherits(e, "sdm_contact_detail") && inherits(e, "sdm_invalid"))
+    msg <- msg_of(stop(e))
+    expect_match(msg, "holds an `@`", fixed = TRUE)
+    expect_match(msg, "an ORCID iD (<https://orcid.org/0000-0002-1825-0097>), an OceanExpert profile URL", fixed = TRUE)
+    expect_match(msg, "keep email addresses and other contact details out of the record", fixed = TRUE)
+    # the contact detail itself is not repeated in the message
+    expect_false(grepl(mail, msg, fixed = TRUE))
+    expect_true(e$field %in% c("name", "id", "affiliation"))
+  }
+  expect_equal(tryCatch(sdm_reviewer("Josiah Carberry", fx_orcid, "info@example.org"), error = function(e) e$field), "affiliation")
+})
+
+test_that("Reviewer Object: id is an http(s) URL; a bare ORCID iD is told how to be one", {
+  expect_equal(sdm_reviewer(id = "http://example.org/reviewers/7")$id, "http://example.org/reviewers/7")
+  for (id in c("r-0042", "orcid.org/0000-0002-1825-0097", "ftp://example.org/r", "https://example.org/a b", "https://")) {
+    expect_error(sdm_reviewer(id = id), "must be an `http(s)` URL", fixed = TRUE, class = "sdm_contact_detail")
+  }
+  msg <- msg_of(sdm_reviewer(id = "0000-0002-1825-0097"))
+  expect_match(msg, "Write the ORCID iD as a URL: https://orcid.org/0000-0002-1825-0097", fixed = TRUE)
+  expect_match(msg, "OceanExpert profile URL", fixed = TRUE)
+})
+
+test_that("Review Object: reviewer and date are required; the reviewer stays an object", {
+  r <- sdm_review(sdm_reviewer("Josiah Carberry", fx_orcid), date = "2026-11-20", rating = 4,
+                  comment = "Core range is right.", version = 7)
+  expect_named(r, c("reviewer", "date", "rating", "comment", "version"))
+  expect_identical(r$rating, 4L)
+  expect_identical(r$version, "7")
+  expect_equal(sdm_to_json(r, pretty = FALSE),
+               paste0('{"reviewer":{"name":"Josiah Carberry","id":"', fx_orcid, '"},"date":"2026-11-20","rating":4,',
+                      '"comment":"Core range is right.","version":"7"}'))
+  # a reviewer with one field is still an object
+  expect_match(sdm_to_json(sdm_review("Josiah Carberry", "2026-11-20"), pretty = FALSE), '"reviewer":{"name":"Josiah Carberry"}', fixed = TRUE)
+  # one string is the id when it is a URL, the name otherwise
+  expect_equal(sdm_review(fx_orcid, "2026-11-20")$reviewer, list(id = fx_orcid))
+  expect_equal(sdm_review("Josiah Carberry", "2026-11-20")$reviewer, list(name = "Josiah Carberry"))
+  # a review that only says the surface was looked at
+  expect_named(sdm_review(sdm_reviewer(id = "https://example.org/reviewers/r-0042"), "2026-11-21"), c("reviewer", "date"))
+  expect_error(sdm_review(), "`reviewer` is needed")
+  expect_error(sdm_review(list()), "at least one of")
+  expect_error(sdm_review(c("A", "B")), "one string")
+  expect_error(sdm_review("reviewer@example.org"), class = "sdm_contact_detail")
+  expect_error(sdm_review(list(name = "Josiah Carberry", phone = "555 0100")), "phone is not a field of a reviewer", class = "sdm_contact_detail")
+  expect_error(sdm_review("Josiah Carberry", comment = 3), "comment", class = "sdm_invalid")
+})
+
+test_that("Review Object: date is a Date, a POSIXct or text, written as YYYY-MM-DD; default today", {
+  day <- function(x) sdm_review("Josiah Carberry", date = x)$date
+  expect_identical(day(as.Date("2026-11-20")), "2026-11-20")
+  expect_identical(day("2026-11-20"), "2026-11-20")
+  expect_identical(day(" 2026-11-20 "), "2026-11-20")
+  # a date-time gives its day: of a POSIXct in its own time zone, of text as it is written
+  expect_identical(day(as.POSIXct("2026-11-20 23:30:00", tz = "America/Los_Angeles")), "2026-11-20")
+  expect_identical(day(as.POSIXct("2026-11-20 00:30:00", tz = "UTC")), "2026-11-20")
+  expect_identical(day(as.POSIXlt("2026-11-20 12:00:00", tz = "UTC")), "2026-11-20")
+  expect_identical(day("2026-11-21T09:30:00Z"), "2026-11-21")
+  expect_identical(sdm_review("Josiah Carberry")$date, format(Sys.Date(), "%Y-%m-%d"))
+  for (bad in list("20 Nov 2026", "2026-11", "20261120", 20261120, NA, as.Date(NA), c("2026-11-20", "2026-11-21"), NULL)) {
+    expect_error(sdm_review("Josiah Carberry", date = bad), "`date` must be one day")
+  }
+  expect_error(day("2026-02-30"), "not a day of the calendar")
+  expect_error(day("2026-13-01"), "not a day of the calendar")
+})
+
+test_that("Review Object: rating is a whole number from 1 to 5", {
+  for (k in 1:5) expect_identical(sdm_review("Josiah Carberry", "2026-11-20", rating = k)$rating, k)
+  expect_identical(sdm_review("Josiah Carberry", "2026-11-20", rating = 3.0)$rating, 3L)
+  for (bad in list(0, 6, 4.5, -1, "4", NA, c(3, 4), TRUE)) {
+    expect_error(sdm_review("Josiah Carberry", "2026-11-20", rating = bad), "`rating` must be a whole number from 1 to 5")
+  }
+})
+
+# areas and reviews in the block ----
+test_that("sdm_props takes one area or review, or a list of them, and writes arrays either way", {
+  area   <- sdm_area("mask", scheme = "fao_areas", gazetteer = "https://example.org/places", ids = "fao:21")
+  review <- sdm_review(sdm_reviewer("Josiah Carberry", fx_orcid), "2026-11-20", rating = 4)
+  one    <- sdm_props("probability", "gam", "x", areas = area, reviews = review)
+  expect_equal(one[["sdm:areas"]], list(area))
+  expect_equal(one[["sdm:reviews"]], list(review))
+  j <- sdm_to_json(one, pretty = FALSE)
+  expect_match(j, '"sdm:areas":[{"roles":["mask"],"scheme":"fao_areas","gazetteer":"https://example.org/places","ids":["fao:21"]}]', fixed = TRUE)
+  expect_match(j, paste0('"sdm:reviews":[{"reviewer":{"name":"Josiah Carberry","id":"', fx_orcid, '"},"date":"2026-11-20","rating":4}]'), fixed = TRUE)
+  # jsonlite alone writes the same arrays
+  expect_match(as.character(jsonlite::toJSON(one, auto_unbox = TRUE)), '"sdm:areas":[{"roles":["mask"]', fixed = TRUE)
+  two <- sdm_props("probability", "gam", "x", areas = list(bg = sdm_area("background", asset = "realms"), area),
+                   reviews = list(review, sdm_review("https://example.org/reviewers/r-0042", "2026-11-21")))
+  expect_length(two[["sdm:areas"]], 2)
+  expect_null(names(two[["sdm:areas"]]))
+  expect_length(two[["sdm:reviews"]], 2)
+  # the fields sit where the specification lists them: after the evaluation, before the query
+  full <- sdm_props("probability", "gam", "x", evaluation = sdm_evaluation(notes = "n"), sql_template = "select 1", areas = area, reviews = review)
+  expect_equal(tail(names(full), 4), c("sdm:evaluation", "sdm:areas", "sdm:reviews", "sdm:sql_template"))
+  expect_true(sdm_validate(fx_item(props = two, assets = list(
+    data = sdm_asset("https://example.org/sdm/p.tif"), realms = sdm_asset("https://example.org/sdm/realms.parquet", roles = "area"))))$ok)
+})
+
+test_that("sdm_props checks areas and reviews built by hand: the schema, and the contact rule in words", {
+  expect_error(sdm_props("probability", "gam", "x", areas = list(title = "no roles")), "roles", class = "sdm_invalid")
+  expect_error(sdm_props("probability", "gam", "x", areas = list(roles = "mask", geometry = list(type = "Point"))), "geometry", class = "sdm_invalid")
+  expect_error(sdm_props("probability", "gam", "x", areas = "mask"), "one sdm_area\\(\\) object or a list of them")
+  expect_error(sdm_props("probability", "gam", "x", reviews = "fine"), "one sdm_review\\(\\) object or a list of them")
+  expect_error(sdm_props("probability", "gam", "x", reviews = list(reviewer = list(name = "Josiah Carberry"))), "date", class = "sdm_invalid")
+  expect_error(sdm_props("probability", "gam", "x", reviews = list(reviewer = list(name = "Josiah Carberry"), date = "2026-11-20", rating = 4.5)),
+               "rating", class = "sdm_invalid")
+  by_hand <- list(reviewer = list(name = "reviewer@example.org"), date = "2026-11-20")
+  expect_error(sdm_props("probability", "gam", "x", reviews = by_hand), class = "sdm_contact_detail")
+  # check = FALSE skips the schema, never the contact rule
+  expect_error(sdm_props("probability", "gam", "x", reviews = by_hand, check = FALSE), class = "sdm_contact_detail")
+  expect_silent(sdm_props("probability", "gam", "x", areas = list(title = "no roles"), check = FALSE))
+  # a date-time written by hand is valid, as the specification allows it
+  expect_silent(sdm_props("probability", "gam", "x", reviews = list(reviewer = list(id = fx_orcid), date = "2026-11-21T09:30:00Z")))
+})
+
+test_that("areas and reviews came with 1.1.0: a 1.0.0 block refuses them", {
+  expect_error(sdm_props("suitability", "gam", "x", areas = sdm_area("mask"), version = "1.0.0"), "sdm:areas")
+  expect_error(sdm_props("suitability", "gam", "x", reviews = sdm_review("Josiah Carberry", "2026-11-20"), version = "1.0.0"), "sdm:reviews")
+})
+
 # regression: a paleo period has no representation in the specification ----
 test_that("env_datetime refuses a year before 0001 or after 9999 instead of writing it", {
   paleo <- list(c(-21000, -21000), c(-21000, 1950), c(0, 100), c(1950, 12000), c("-21000", "1950"),

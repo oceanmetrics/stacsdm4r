@@ -150,6 +150,10 @@ schema_errors <- function(json, key, doc) {
       }
     } else if (keyword == "contains" && grepl("stac_extensions$", at)) {
       msg <- sprintf("must contain the identifier %s", spec_manifest()$schemas[[key]]$id)
+    } else if (keyword == "pattern" && grepl("/sdm:reviews/[0-9]+/reviewer/(name|affiliation)$", at)) {
+      msg <- "holds an @: a review is public and holds no contact detail; name the reviewer by an id URL (ORCID iD, OceanExpert profile)"
+    } else if (keyword == "pattern" && grepl("/sdm:reviews/[0-9]+/reviewer/id$", at)) {
+      msg <- "must be an http(s) URL without an @, such as an ORCID iD or an OceanExpert profile; not an email address"
     } else if (keyword == "anyOf" && at == "" && kind == "collection") {
       msg <- "a Collection that declares the extension needs sdm: fields at the top level, in assets, in item_assets or in summaries"
     } else if (keyword == "anyOf" && at == "" && startsWith(key, "diagnostics")) {
@@ -641,6 +645,28 @@ sdm_advice <- function(doc, kind, key = NA_character_, source = NULL) {
   if (length(no_sum)) {
     add("checksum-missing", "/assets", sprintf("no file:checksum on data asset%s: %s", if (length(no_sum) > 1) "s" else "", paste(no_sum, collapse = ", ")),
         "a checksum lets a harvested copy be verified")
+  }
+
+  # areas ----
+  areas <- props[["sdm:areas"]]
+  # an area of a Collection can name an asset every Item has
+  area_keys <- c(akeys, if (!is_item && is.list(doc$item_assets)) names(doc$item_assets))
+  if (is.list(areas) && is.null(names(areas))) {
+    for (i in seq_along(areas)) {
+      a <- areas[[i]]
+      if (!is.list(a)) next
+      at    <- sprintf("%s/sdm:areas/%d", base, i - 1)
+      label <- a$title %||% a$scheme %||% paste(unlist(a$roles), collapse = ", ")
+      if (!(is_string(a$gazetteer) && length(a$ids)) && is.null(a$asset) && is.null(a$href)) {
+        add("area-geometry", at, sprintf("area '%s' gives no geometry a client can fetch", label),
+            "gazetteer with ids (preferred), or asset: the key of an asset with role area, or href")
+      }
+      if (is_string(a$asset) && !a$asset %in% area_keys) {
+        add("area-asset", paste0(at, "/asset"),
+            sprintf("area '%s' names the asset '%s', which this document does not have", label, a$asset),
+            "an asset with role area that holds the polygons")
+      }
+    }
   }
 
   # taxa ----

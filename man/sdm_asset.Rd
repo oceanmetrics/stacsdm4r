@@ -23,7 +23,7 @@ sdm_asset(
 
 \item{roles}{asset roles; the extension recommends \code{"data"}, \code{"uncertainty"},
 \code{"observations"}, \code{"effort"}, \code{"predictor"}, \code{"model"}, \code{"code"}, \code{"diagnostic"}, \code{"report"},
-\code{"taxa"}}
+\code{"taxa"}, and \code{"area"} for the polygons of an area that \code{\link[=sdm_area]{sdm_area()}} names by \code{asset}}
 
 \item{title, description}{human-readable text}
 

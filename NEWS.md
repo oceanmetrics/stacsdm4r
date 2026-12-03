@@ -1,3 +1,46 @@
+# stacsdm4r 0.2.0
+
+Follows the released version 1.1.0 of the `sdm` extension, which added `sdm:areas` and
+`sdm:reviews` (specification `d90acca`; its schemas, fixtures and crosswalk are those of the tag
+`v1.1.0`). The package is experimental: its functions and arguments may still change.
+
+- **Areas**: `sdm_area()` builds an Area Object for `sdm:areas`, the areas that limited a model:
+  `roles` (`"background"`, where background or pseudo-absence points were drawn; `"mask"`, where
+  the predicted surface is kept), `title`, `description`, `scheme`, `gazetteer` with `ids`
+  (strings or whole numbers), `asset`, `href` and `citation`. The asset role `"area"` is for the
+  polygons an area names by `asset`.
+- **Expert reviews**: `sdm_review()` builds a Review Object for `sdm:reviews` (`reviewer`,
+  `date`, `rating` from 1 to 5, `comment`, `version`) and `sdm_reviewer()` its reviewer (`name`,
+  `id`, `affiliation`). `date` is a `Date`, a `POSIXct` or text, is written as `YYYY-MM-DD` and
+  defaults to today. A review is public, so it holds no contact detail: an `@` in the name, id
+  or affiliation, and an `id` that is not an `http(s)` URL, are refused with an error of class
+  `sdm_contact_detail` that says to name the reviewer by an ORCID iD, an OceanExpert profile URL
+  or a URL the publisher issues.
+- `sdm_props()` takes `areas` and `reviews`: one object or a list of them, written as arrays
+  either way. With `version = "1.0.0"` they are refused, as the fields came with 1.1.0.
+- `sdm_add_area()` and `sdm_add_review()` append an area or a review to an Item or a Collection
+  that exists and change nothing else. One the document already holds is not added twice, and
+  a document that names the 1.0.0 identifier is refused.
+- `sdm_to_json()` and `sdm_write()` keep the `ids` of an area an array at length one, as they do
+  `roles`. One object written by hand in the place of `sdm:areas` or `sdm:reviews` is not made
+  an array: it is invalid, as the same document is on disk.
+- `sdm_validate()` advises (it is not an error) when an area gives no geometry a client can
+  fetch, that is neither `gazetteer` with `ids`, nor `asset`, nor `href` (rule `area-geometry`),
+  and when an area's `asset` is not a key of the document's assets (rule `area-asset`). The
+  error for an `@` in a reviewer, or an `id` that is not a URL, says so in words.
+- **ODMAP**: the crosswalk now maps *Background data* to `sdm:areas` with role `background`
+  (partial), *Expert judgement* to `sdm:reviews` (direct, next to `sdm:evaluation.notes`) and
+  *Post-processing* to `sdm:areas` with role `mask`; it holds 28 direct, 36 partial and 20
+  unmapped elements. `sdm_odmap_draft()` fills these elements from the areas of the matching
+  role and from the reviews, as text, and the ODMAP coverage that `sdm_validate()` reports counts
+  *Expert judgement*.
+- The bundled specification is the released 1.1.0: 86 conformance fixtures, among them 16 for
+  areas and reviews. `sdm_conformance()` lists them.
+- Fixed: the ODMAP crosswalk (`inst/extdata/spec/docs/odmap-crosswalk.csv`) was left out of the
+  repository by a `.gitignore` rule, so an install from GitHub had no crosswalk and
+  `sdm_odmap_crosswalk()`, `sdm_odmap_check()`, `sdm_odmap_draft()` and the advice of
+  `sdm_validate()` on an Item stopped with "bundled specification file not found".
+
 # stacsdm4r 0.1.0
 
 First version. Implements version 1.1.0 of the `sdm` extension of STAC, and reads and validates

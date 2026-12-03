@@ -9,7 +9,15 @@ test_that("the bundled manifest lists the fixtures on disk, and nothing else", {
   expect_false(anyDuplicated(fx$path) > 0)
   expect_true(all(file.exists(fx$file)))
   expect_equal(dirname(fx$path), ifelse(fx$valid, "valid", "invalid"))
-  expect_gte(nrow(fx), 62)
+  expect_gte(nrow(fx), 86)
+})
+
+test_that("the fixtures of sdm:areas and sdm:reviews are among them: 2 valid, 14 invalid", {
+  mine <- fx[grepl("^(valid|invalid)/item-(areas|reviews)", fx$path), ]
+  expect_equal(sum(mine$valid), 2)
+  expect_equal(sum(!mine$valid), 14)
+  expect_true(all(mine$schema == "sdm-1.1.0"))
+  expect_true(all(startsWith(mine$error_pointer[!mine$valid], "/properties/sdm:")))
 })
 
 # the fixtures of the extension schemas (Items and Collections) are validated the way a user

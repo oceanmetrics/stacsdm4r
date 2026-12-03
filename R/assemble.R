@@ -5,10 +5,15 @@ NULL
 
 # keys whose value is a json array even when it has one element. jsonlite unboxes every atomic
 # vector of length one, which turns `roles = "data"` into a string and breaks the document; an
-# unnamed list is always an array, so these are converted to lists before serialising.
+# unnamed list is always an array, so these are converted to lists before serialising. an
+# array of objects (sdm:areas, sdm:reviews, links) is an unnamed list already, at any length;
+# one object given in its place is written as the object it is, and is invalid: a document read
+# from a file must get the same verdict when it is written back (conformance fixture
+# invalid/item-areas-object.json), so the wrapping is done by sdm_props() and sdm_add_area().
 ARRAY_KEYS <- c(
   "stac_extensions", "roles", "bbox", "keywords", "links", "providers", "conformsTo",
   "sdm:derived_from", "sdm:predictors", "sdm:taxa", "sdm:value_range", "sdm:env_datetime",
+  "ids",
   "proj:shape", "proj:transform", "proj:bbox", "raster:bands", "bands", "table:columns",
   "pmtiles:layers", "interval", "coordinates", "values", "extent", "features",
   "metrics", "response_curves", "variable_importance", "errors",
@@ -52,10 +57,13 @@ json_prep <- function(x, key = "", parent = "") {
 #' Arrays stay arrays: `jsonlite` turns every vector of length one into a scalar when it
 #' unboxes, so `roles = "data"` would be written as a string. Here the keys that STAC and the
 #' extension define as arrays (`stac_extensions`, `roles`, `bbox`, `keywords`, `links`,
-#' `sdm:predictors`, `sdm:derived_from`, `raster:bands`, the arrays of a diagnostics bundle, every
-#' entry of `summaries`, ...) are written as arrays whatever their length, and so is anything
-#' wrapped in `I()`. Empty `assets` and `properties` are written as objects, `NULL` as `null`,
-#' and numbers with full precision.
+#' `sdm:predictors`, `sdm:derived_from`, `raster:bands`, the `roles` and `ids` of an area, the
+#' arrays of a diagnostics bundle, every entry of `summaries`, ...) are written as arrays
+#' whatever their length, and so is anything wrapped in `I()`. An array of objects, such as
+#' `sdm:areas` and `sdm:reviews`, is an unnamed list, which is an array at any length:
+#' [sdm_props()], [sdm_add_area()] and [sdm_add_review()] build it from one object or several.
+#' An object, such as the `reviewer` of a review, stays an object. Empty `assets` and
+#' `properties` are written as objects, `NULL` as `null`, and numbers with full precision.
 #'
 #' @param x a document as a nested list
 #' @param pretty indent the output
@@ -158,7 +166,7 @@ sdm_link <- function(rel, href, type = NULL, title = NULL, ...) {
 #'   [sdm_write_catalog()] copies next to the Item and links relatively)
 #' @param roles asset roles; the extension recommends `"data"`, `"uncertainty"`,
 #'   `"observations"`, `"effort"`, `"predictor"`, `"model"`, `"code"`, `"diagnostic"`, `"report"`,
-#'   `"taxa"`
+#'   `"taxa"`, and `"area"` for the polygons of an area that [sdm_area()] names by `asset`
 #' @param title,description human-readable text
 #' @param type media type; default from the extension of `href`
 #' @param path local file to read size and checksum from; default `href` when that is a file
@@ -439,6 +447,88 @@ sdm_item_from_raster <- function(x, props, id = NULL, href = NULL, asset_key = "
     out[["visual"]] <- raster_asset(mercator, merc_href, "visual", "EPSG:3857 copy for web maps")$asset
   }
   sdm_item(id = id, props = props, assets = c(out, assets), bbox = main$bbox, ...)
+}
+
+# areas and reviews of a document that exists ----
+
+# append objects to an array field of an Item (its properties) or a Collection (its top level).
+# nothing else of the document changes. an object the field already holds is not added again.
+add_objects <- function(doc, field, new) {
+  if (!is.list(doc) || !isTRUE(doc$type %in% c("Feature", "Collection"))) {
+    stop("`item` must be a STAC Item or Collection as a list: read a file with sdm_read().", call. = FALSE)
+  }
+  listed  <- unlist(doc$stac_extensions)
+  version <- Filter(function(v) sdm_extension(v) %in% listed, sdm_versions())
+  if (!length(version)) {
+    cli::cli_abort(c(
+      "The document does not name the SDM extension in {.field stac_extensions}, so {.field {field}} cannot be added.",
+      "i" = "Its identifier is {.url {sdm_extension()}}."),
+      class = "sdm_invalid", call = NULL)
+  }
+  if (!field %in% names(read_schema(paste0("sdm-", version[1]))$definitions$fields$properties)) {
+    cli::cli_abort(c(
+      "{.field {field}} is not a field of version {version[1]} of the SDM extension, which the document names.",
+      "i" = "It came with 1.1.0, which is additive: replace the identifier in {.field stac_extensions} with {.url {sdm_extension()}}."),
+      class = "sdm_invalid", call = NULL)
+  }
+  is_item <- identical(doc$type, "Feature")
+  props   <- if (is_item) doc$properties else doc
+  old     <- props[[field]]
+  if (!is.null(old) && (!is.list(old) || !is.null(names(old)))) {
+    stop("`", field, "` of the document is not an array.", call. = FALSE)
+  }
+  text <- function(x) sdm_to_json(list(x = x), pretty = FALSE)
+  have <- vapply(old %||% list(), text, character(1))
+  for (x in new) {
+    if (text(x) %in% have) next
+    old  <- c(old, list(x))
+    have <- c(have, text(x))
+  }
+  if (is_item) doc$properties[[field]] <- old else doc[[field]] <- old
+  doc
+}
+
+#' Add an area or an expert review to an Item
+#'
+#' Appends to `sdm:areas` or `sdm:reviews` of an Item (in its `properties`) or of a Collection
+#' (at its top level) that exists, for example one read with [sdm_read()]. Nothing else of the
+#' document changes: not its `version`, its date-times or its `stac_extensions`. An area or a
+#' review the document already holds, the same in every field, is not added a second time.
+#'
+#' Both fields came with version 1.1.0 of the extension: a document that names the 1.0.0
+#' identifier is refused, with the identifier to replace it by.
+#'
+#' A review is of one version of a surface. `sdm_add_review()` does not guess which: give
+#' `version` to [sdm_review()].
+#'
+#' @param item Item (or Collection) as a list
+#' @param area one [sdm_area()] object, or a list of them
+#' @param review one [sdm_review()] object, or a list of them
+#' @return the document with the area or the review added
+#' @examples
+#' item <- sdm_read(sdm_example("item-nc-seasonal.json"))
+#' item <- sdm_add_area(item, sdm_area("mask", scheme = "eez",
+#'   gazetteer = "https://example.org/places", ids = "eez:8456"))
+#' item <- sdm_add_review(item, sdm_review(
+#'   sdm_reviewer("Josiah Carberry", "https://orcid.org/0000-0002-1825-0097"),
+#'   date = "2026-11-20", rating = 4, comment = "Core range is right."))
+#' str(item$properties[c("sdm:areas", "sdm:reviews")])
+#' sdm_validate(item)$ok
+#' @export
+#' @concept assemble
+sdm_add_area <- function(item, area) {
+  areas <- as_objects(area, "roles", "area", "sdm_area()")
+  check_fields(list(`sdm:areas` = areas), what = "Area Object")
+  add_objects(item, "sdm:areas", areas)
+}
+
+#' @rdname sdm_add_area
+#' @export
+sdm_add_review <- function(item, review) {
+  reviews <- as_objects(review, "reviewer", "review", "sdm_review()")
+  for (r in reviews) if (is.list(r) && !is.null(r$reviewer)) check_reviewer(r$reviewer)
+  check_fields(list(`sdm:reviews` = reviews), what = "Review Object")
+  add_objects(item, "sdm:reviews", reviews)
 }
 
 # collection and catalog ----
