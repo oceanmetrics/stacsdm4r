@@ -13,7 +13,7 @@ Description: Tools for the 'sdm' extension of the SpatioTemporal Asset Catalog
     Ocean Metrics publish API.
 License: MIT + file LICENSE
 URL: https://github.com/oceanmetrics/stacsdm4r,
-    https://oceanmetrics.github.io/stacsdm4r/
+    https://oceanmetrics.io/stacsdm4r/
 BugReports: https://github.com/oceanmetrics/stacsdm4r/issues
 Encoding: UTF-8
 Depends:

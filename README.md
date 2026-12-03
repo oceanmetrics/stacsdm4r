@@ -42,8 +42,9 @@ The package is not on CRAN. From GitHub:
 remotes::install_github("oceanmetrics/stacsdm4r")
 ```
 
-The documentation site (<https://oceanmetrics.github.io/stacsdm4r/>) is not published yet: the
-help pages of the installed package (`help(package = "stacsdm4r")`) are the reference.
+Documentation: <https://oceanmetrics.io/stacsdm4r/> (function reference, the quick-start
+article and the changelog). The specification is at <https://oceanmetrics.io/stac-sdm/>, and the
+Python sibling at <https://oceanmetrics.io/stacsdm4py/>.
 
 `terra`, `sf` and `arrow` are optional: they are needed by the converters and the item index, not
 by describing, assembling, validating or publishing.
