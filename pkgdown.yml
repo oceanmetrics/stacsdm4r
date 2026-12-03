@@ -1,0 +1,9 @@
+pandoc: 3.8.3
+pkgdown: 2.2.1
+pkgdown_sha: ~
+articles:
+  stacsdm4r: stacsdm4r.html
+last_built: 2026-12-03T12:36Z
+urls:
+  reference: https://oceanmetrics.io/stacsdm4r/reference
+  article: https://oceanmetrics.io/stacsdm4r/articles
